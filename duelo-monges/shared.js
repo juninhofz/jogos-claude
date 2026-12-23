@@ -8,7 +8,7 @@
   const DASH_V = 24, DASH_T = 0.2;
   const ARENA_R = 42; // o templo flutua (agora todo mundo voa, então não tem mais queda)
   // voo o tempo todo: cada monge anda montado no próprio elemento
-  const FLY_T = 6, FLY_CD = 16, FLY_SPEED = 11.5, FLY_MAX = 26;
+  const FLY_T = 6, FLY_CD = 16, FLY_SPEED = 13, FLY_MAX = 26;
   const MIN_Y = 0.5, HOV = 0.45, BOUND_R = 60;
   const PAD_R = 1.4, PAD_VY = 19.5;
   // carregar o ataque: segurar o botão deixa a magia maior e mais forte
@@ -94,7 +94,7 @@
       const v = FLY_SPEED * mul;
       const tx = mx * v, ty = my * v * 0.85, tz = mz * v;
       // acelera rápido, mas freia devagar (desliza no ar)
-      let k = ml > 0.05 ? 6.5 : 3.4;
+      let k = ml > 0.05 ? 8 : 4.2;
       if (s.kt > 0) k = 1.3;
       k = Math.min(1, k * DT);
       s.vx += (tx - s.vx) * k; s.vy += (ty - s.vy) * k; s.vz += (tz - s.vz) * k;
@@ -203,35 +203,35 @@
   // elementos: básico (clique) e especial (Q)
   const ELEMENTS = {
     fogo: {
-      name: 'Fogo', color: 0xff7a2a, css: '#FF6A2A', robe: 0xd9442b, robeDark: 0xa8321d, hp: 100, dash: 1.6,
+      name: 'Fogo', color: 0xff7a2a, css: '#FF6A2A', robe: 0xd9442b, robeDark: 0xa8321d, hp: 140, dash: 1.6,
       basic: { name: 'Bola de fogo', kind: 'proj', spd: 27, dmg: 13, rate: 0.42, r: 0.38, life: 1.7, grav: 0, splash: 1.8 },
       spec: { name: 'Meteoro', mana: 40, cd: 5, desc: 'Cai do céu onde você mirar' },
       def: { name: 'Chuva de brasas', mana: 30, cd: 7, desc: 'Leque de 7 bolas de fogo de uma vez' },
       desc: 'Queima o inimigo aos poucos. Derrete quem estiver congelado.'
     },
     gelo: {
-      name: 'Gelo', color: 0x8fdcff, css: '#3AB5F0', robe: 0x2f7fc9, robeDark: 0x1f5a94, hp: 100, dash: 1.6,
+      name: 'Gelo', color: 0x8fdcff, css: '#3AB5F0', robe: 0x2f7fc9, robeDark: 0x1f5a94, hp: 140, dash: 1.6,
       basic: { name: 'Estilhaço', kind: 'proj', spd: 40, dmg: 11, rate: 0.34, r: 0.3, life: 1.3, grav: 0 },
       spec: { name: 'Nova gelada', mana: 45, cd: 6, desc: 'Congela todo mundo perto de você' },
       def: { name: 'Escudo de gelo', mana: 30, cd: 9, desc: 'Segura até 45 de dano e ninguém te empurra' },
       desc: 'Deixa lento. Três acertos seguidos congelam.'
     },
     raio: {
-      name: 'Raio', color: 0xd9a6ff, css: '#9B5CF0', robe: 0x6b43c9, robeDark: 0x48298f, hp: 100, dash: 1.6,
+      name: 'Raio', color: 0xd9a6ff, css: '#9B5CF0', robe: 0x6b43c9, robeDark: 0x48298f, hp: 135, dash: 1.6,
       basic: { name: 'Faísca', kind: 'zap', range: 36, dmg: 9, rate: 0.3 },
       spec: { name: 'Corrente', mana: 40, cd: 5, desc: 'Pula de inimigo em inimigo e atordoa' },
       def: { name: 'Teleporte', mana: 25, cd: 5, desc: 'Some e aparece 10 metros à frente' },
       desc: 'Acerta na hora, sem viagem. Estilhaça quem estiver congelado.'
     },
     terra: {
-      name: 'Terra', color: 0xc9a06a, css: '#8A6A3A', robe: 0x6f7f35, robeDark: 0x4d5a22, hp: 125, dash: 1.9,
+      name: 'Terra', color: 0xc9a06a, css: '#8A6A3A', robe: 0x6f7f35, robeDark: 0x4d5a22, hp: 170, dash: 1.9,
       basic: { name: 'Pedrada', kind: 'proj', spd: 25, dmg: 21, rate: 0.72, r: 0.5, life: 1.8, grav: 7, knock: 6 },
       spec: { name: 'Erupção', mana: 40, cd: 6, desc: 'Espinhos de pedra saem do chão onde você mirar e jogam para o alto' },
       def: { name: 'Parede de pedra', mana: 30, cd: 8, desc: 'Levanta uma parede que segura magias e monges' },
       desc: 'Mais vida e golpes pesados que empurram. Esmaga quem estiver atordoado.'
     },
     vento: {
-      name: 'Vento', color: 0xbff7ea, css: '#25B89A', robe: 0x2aa58c, robeDark: 0x1b7563, hp: 90, dash: 0.8,
+      name: 'Vento', color: 0xbff7ea, css: '#25B89A', robe: 0x2aa58c, robeDark: 0x1b7563, hp: 125, dash: 0.8,
       basic: { name: 'Lâmina de vento', kind: 'proj', spd: 46, dmg: 9, rate: 0.27, r: 0.42, life: 0.9, grav: 0, knock: 4, pierce: 1 },
       spec: { name: 'Tornado', mana: 40, cd: 6, desc: 'Redemoinho que levanta e arrasta' },
       def: { name: 'Rajada', mana: 25, cd: 6, desc: 'Sopro forte que empurra e desfaz magias' },

@@ -1510,7 +1510,7 @@ function lookMove(e) {
   touch.dx += e.clientX - l[0]; touch.dy += e.clientY - l[1];
   l[0] = e.clientX; l[1] = e.clientY;
 }
-let aimFoe = false, lookActiveT = 0;
+let aimFoe = false, lookActiveT = 0, assistLast = null;
 // mira assistida (estilo dos jogos de tiro no celular): perto de um inimigo a mira é puxada
 // um pouco para ele e acompanha um pouco quando ele se mexe. Nunca trava: puxa no máximo
 // uma parte do caminho, mais forte quando você está mexendo a mira, e solta fora do cone.
@@ -1528,18 +1528,25 @@ function applyAimAssist(dt) {
     let ey = wy - yaw; while (ey > Math.PI) ey -= 2 * Math.PI; while (ey < -Math.PI) ey += 2 * Math.PI;
     const ep = wp - pitch, err = Math.hypot(ey * Math.cos(pitch), ep);
     // cone: um pouco maior que o corpo do monge naquela distância
-    const cone = clamp(Math.atan(1.3 / d) + 0.05, 0.08, 0.26);
+    const cone = clamp(Math.atan(2.2 / d) + 0.08, 0.13, 0.4);
     if (err > cone || err >= bestE) continue;
     if (DM.rayWorld(cx, cy, cz, dx / d, dy / d, dz / d, d) < d - 0.6) continue;
     best = m; bestE = err; bestDY = ey; bestDP = ep;
-    best.cone = cone;
+    best.cone = cone; best.wy = wy; best.wp = wp;
   }
-  if (!best) return;
+  if (!best) { assistLast = null; return; }
+  // acompanha: se o alvo andou na tela, a mira vai junto (boa parte do caminho)
+  if (assistLast && assistLast.m === best) {
+    let dy = best.wy - assistLast.wy; while (dy > Math.PI) dy -= 2 * Math.PI; while (dy < -Math.PI) dy += 2 * Math.PI;
+    const dp = best.wp - assistLast.wp;
+    if (Math.abs(dy) < 0.15 && Math.abs(dp) < 0.15) { yaw += dy * 0.6; pitch = clamp(pitch + dp * 0.6, -1.2, 1.05); }
+  }
+  assistLast = { m: best, wy: best.wy, wp: best.wp };
   // força: some na borda do cone e perto do centro (não "gruda" de vez)
   const edge = 1 - bestE / best.cone, inner = clamp(bestE / 0.012, 0, 1);
   const active = performance.now() - lookActiveT < 250 || Math.hypot(pred.vx, pred.vz) > 3;
-  const k = (MOBILE ? (active ? 3.4 : 1.6) : (active ? 1.6 : 0.6)) * edge * inner;
-  const a = Math.min(0.35, k * dt), maxStep = 0.9 * dt; // no máximo ~50 graus por segundo
+  const k = (MOBILE ? (active ? 7 : 4) : (active ? 3.5 : 1.6)) * (0.35 + 0.65 * edge) * inner;
+  const a = Math.min(0.5, k * dt), maxStep = 1.8 * dt; // no máximo ~100 graus por segundo
   yaw += clamp(bestDY * a, -maxStep, maxStep);
   pitch = clamp(pitch + clamp(bestDP * a, -maxStep, maxStep), -1.2, 1.05);
 }
@@ -1550,7 +1557,7 @@ function applyTouchLook(dt) {
   if (Math.abs(touch.dx) < 0.05) touch.dx = 0; if (Math.abs(touch.dy) < 0.05) touch.dy = 0;
   // curva: movimentos pequenos são precisos, grandes viram rápido
   const sp = Math.hypot(mx, my) / Math.max(dt, 0.001), boost = clamp(0.8 + sp / 2500, 0.8, 1.6);
-  const k = TSENS() * boost * (aimAssist && aimFoe ? 0.62 : 1);
+  const k = TSENS() * boost * (aimAssist && aimFoe ? 0.55 : 1);
   lookActiveT = performance.now();
   yaw -= mx * k; pitch = clamp(pitch - my * k * 0.85, -1.2, 1.05);
 }
@@ -1654,6 +1661,18 @@ function localCast(st, k) {
   if (k >= 1) { tone(220, 0.25, 0.35, 'triangle', 0, 660); shake = Math.min(0.6, shake + 0.25); }
   const a = DM.aim(st, yaw, pitch);
   if (el === 'terra') rockFromGround(a.o[0], a.o[1], a.o[2], k > 0.5);
+  const helpT = (cone, maxD) => {
+    let best = null, bc = cone;
+    for (const [id, m] of avatars) {
+      if (m.deadT >= 0 || !m.g.visible || isAlly(id)) continue;
+      const q = m.g.position, dx = q.x - a.o[0], dy = q.y + 1 - a.o[1], dz = q.z - a.o[2], L = Math.hypot(dx, dy, dz);
+      if (L > maxD || L < 0.5) continue;
+      const ang = Math.acos(clamp((dx * a.d[0] + dy * a.d[1] + dz * a.d[2]) / L, -1, 1));
+      if (ang >= bc || DM.rayWorld(a.o[0], a.o[1], a.o[2], dx / L, dy / L, dz / L, L) < L - 0.4) continue;
+      bc = ang; best = m;
+    }
+    return best;
+  };
   if (B.kind === 'zap') {
     const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], B.range * (1 + k * 0.3));
     let t = wt;
@@ -1664,13 +1683,14 @@ function localCast(st, k) {
       const tt = DM.rayBox(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], [p.x - fat, p.y, p.z - fat, p.x + fat, p.y + 1.8, p.z + fat], t);
       if (tt >= 0 && tt < t) t = tt;
     }
+    if (t >= wt) { const hm = helpT(0.07 + k * 0.04, B.range * (1 + k * 0.3)); if (hm) { const q = hm.g.position; boltFx([V(...a.o), V(q.x, q.y + 1, q.z)], 0xc58bff, 0.12 + k * 0.15, 0.03 + k * 0.07); return true; } }
     boltFx([V(...a.o), V(a.o[0] + a.d[0] * t, a.o[1] + a.d[1] * t, a.o[2] + a.d[2] * t)], 0xc58bff, 0.12 + k * 0.15, 0.03 + k * 0.07);
     return true;
   }
   const g = makeProj(el), spd = B.spd * (1 + k * 0.15);
   g.position.set(a.o[0], a.o[1], a.o[2]);
   if (k > 0) g.scale.setScalar(1 + k * 0.9);
-  localProj.push({ type: el, g, vx: a.d[0] * spd, vy: a.d[1] * spd + (B.grav ? 1.5 : 0), vz: a.d[2] * spd, grav: (B.grav || 0) * (1 - k * 0.4), die: performance.now() + B.life * (1 + k * 0.2) * 1000, r: B.r * (1 + k * 0.9), pierce: !!B.pierce });
+  localProj.push({ type: el, g, vx: a.d[0] * spd, vy: a.d[1] * spd + (B.grav ? 1.5 : 0), vz: a.d[2] * spd, grav: (B.grav || 0) * (1 - k * 0.4), die: performance.now() + B.life * (1 + k * 0.2) * 1000, r: B.r * (1 + k * 0.9), pierce: !!B.pierce, home: helpT(0.2, spd * B.life) });
   return true;
 }
 function boxAt(x, y, z, r) {
@@ -1684,6 +1704,18 @@ function updateLocalProj(dt) {
     let dead = performance.now() > p.die, hitWorld = false;
     for (let k = 0; k < 2 && !dead; k++) {
       const h = dt / 2;
+      if (p.home) {
+        const m = p.home;
+        if (m.deadT >= 0 || !m.g.visible) p.home = null;
+        else {
+          const q = m.g.position, gp = g.position, dx = q.x - gp.x, dy = q.y + 1 - gp.y, dz = q.z - gp.z, L = Math.hypot(dx, dy, dz) || 1, sp = Math.hypot(p.vx, p.vy, p.vz) || 1;
+          if ((dx * p.vx + dy * p.vy + dz * p.vz) / (L * sp) > 0.55) {
+            const kk = Math.min(1, 3.2 * h);
+            p.vx += (dx / L * sp - p.vx) * kk; p.vy += (dy / L * sp - p.vy) * kk; p.vz += (dz / L * sp - p.vz) * kk;
+            const n = Math.hypot(p.vx, p.vy, p.vz) || 1; p.vx *= sp / n; p.vy *= sp / n; p.vz *= sp / n;
+          } else p.home = null;
+        }
+      }
       p.vy -= p.grav * h;
       g.position.x += p.vx * h; g.position.y += p.vy * h; g.position.z += p.vz * h;
       const q = g.position;
@@ -1797,7 +1829,12 @@ function sampleSnaps(rt) {
   if (rt >= b.k) return { a: b, b, t: 0 };
   for (let i = snaps.length - 1; i > 0; i--) { if (snaps[i - 1].k <= rt) { a = snaps[i - 1]; b = snaps[i]; break; } }
   if (rt <= a.k) return { a, b: a, t: 0 };
-  return { a, b, t: (rt - a.k) / Math.max(1, b.k - a.k) };
+  const ia = snaps.indexOf(a);
+  return { a, b, t: (rt - a.k) / Math.max(1, b.k - a.k), a0: snaps[ia - 1] || a, b1: snaps[ia + 2] || b };
+}
+function cr(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  return 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
 }
 function updateRemotes(rt, dt) {
   const smp = sampleSnaps(rt);
@@ -1810,7 +1847,14 @@ function updateRemotes(rt, dt) {
     const el = ELIDS[pb[7]] || 'fogo';
     let m = avatars.get(id);
     if (!m || m.el !== el || m.team !== pb[8] || m.ffa !== ffa) { if (m) disposeMonk(m); m = makeMonk(el, pb[8], ffa); avatars.set(id, m); }
-    const x = lerp(pa[1], pb[1], t), y = lerp(pa[2], pb[2], t), z = lerp(pa[3], pb[3], t);
+    let x = lerp(pa[1], pb[1], t), y = lerp(pa[2], pb[2], t), z = lerp(pa[3], pb[3], t);
+    if (smp.a0 && t > 0) {
+      const p0 = smp.a0.pm.get(id) || pa, p3 = smp.b1.pm.get(id) || pb;
+      // só curva se não houve teleporte/renascer no meio
+      if (Math.hypot(p0[1] - pa[1], p0[3] - pa[3]) < 4 && Math.hypot(p3[1] - pb[1], p3[3] - pb[3]) < 4) {
+        x = cr(p0[1], pa[1], pb[1], p3[1], t); y = cr(p0[2], pa[2], pb[2], p3[2], t); z = cr(p0[3], pa[3], pb[3], p3[3], t);
+      }
+    }
     const alive = pb[6] & 1;
     if (alive && m.deadT >= 0) m.deadT = -1;
     if (!alive && m.deadT < 0) m.deadT = 0;
@@ -1946,6 +1990,9 @@ function updateHud() {
   if ((fl & 8) && !(fl & 4)) st.push('<span style="background:#4a9ad9">Lento</span>');
   if (me.pw > 0) st.push(`<span style="background:#8b4fd6">Poder ${Math.ceil(me.pw)}s</span>`);
   if (fl & 32) st.push('<span style="background:#b0902a">Protegido</span>');
+  if (me.hp > (window.__prevHp || 0) && me.hp < me.mx && meAlive) window.__healT = performance.now();
+  window.__prevHp = me.hp;
+  if (meAlive && me.hp < me.mx && performance.now() - (window.__healT || 0) < 400) st.push('<span style="background:#2fa860">Curando</span>');
   if (me.sh > 0) st.push(`<span style="background:#3a9fd9">Escudo ${me.sh}</span>`);
   if (me.fs > 0) st.push(`<span style="background:#1f9c82">Rapidez ${Math.ceil(me.fs)}s</span>`);
   $('#status').innerHTML = st.join('');

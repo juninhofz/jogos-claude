@@ -229,6 +229,20 @@ function aimFor(p) {
   }
   return DM.aim(p.st, p.yaw, p.pitch);
 }
+// ajuda de mira das magias: o inimigo visível mais perto da linha da mira (dentro de um cone)
+function assistTarget(room, p, a, cone, maxD) {
+  let best = null, bc = cone;
+  for (const q of room.players.values()) {
+    if (!q.alive || sameTeam(room, p, q)) continue;
+    const c = chest(q), dx = c[0] - a.o[0], dy = c[1] - a.o[1], dz = c[2] - a.o[2], L = Math.hypot(dx, dy, dz);
+    if (L > maxD || L < 0.5) continue;
+    const ang = Math.acos(clamp((dx * a.d[0] + dy * a.d[1] + dz * a.d[2]) / L, -1, 1));
+    if (ang >= bc) continue;
+    if (DM.rayWorld(a.o[0], a.o[1], a.o[2], dx / L, dy / L, dz / L, L) < L - 0.4) continue;
+    bc = ang; best = q;
+  }
+  return best;
+}
 function rayPlayers(room, p, o, d, maxT, fat) {
   let best = maxT, hit = null;
   for (const q of room.players.values()) {
@@ -286,7 +300,7 @@ function hitPlayer(room, v, a, dmg, el, o) {
     const pr = o.lift;
     v.st.vx = (pr.x - v.st.x) * 2.2 + pr.vx; v.st.vz = (pr.z - v.st.z) * 2.2 + pr.vz; v.st.vy = 7.5; v.st.g = 0; v.st.kt = 0.5; v.st.dt = 0;
   }
-  v.hp -= dmg;
+  v.hp -= dmg; v.hurtT = t;
   if (a && a !== v) { v.lastHitBy = a.id; v.lastHitAt = t; }
   ev(room, ['hit', v.id, a ? a.id : '', dmg, combo, EL_IDS.indexOf(el)]);
   if (v.bot) { v.ai.hurtAt = t; if (a && a !== v) { v.ai.alertId = a.id; v.ai.alertAt = t; } }
@@ -328,14 +342,16 @@ function castBasic(room, p, k) {
   if (B.kind === 'zap') {
     const range = B.range * (1 + k * 0.3);
     const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], range);
-    const hp = rayPlayers(room, p, a.o, a.d, wt, 0.1 + k * 0.35);
+    let hp = rayPlayers(room, p, a.o, a.d, wt, 0.1 + k * 0.35);
+    if (!hp.q) { const q = assistTarget(room, p, a, 0.07 + k * 0.04, range); if (q) { const c = chest(q), L = Math.hypot(c[0] - a.o[0], c[1] - a.o[1], c[2] - a.o[2]); a.d = [(c[0] - a.o[0]) / L, (c[1] - a.o[1]) / L, (c[2] - a.o[2]) / L]; hp = { q, t: L }; } }
     const t = hp.q ? hp.t : wt;
     ev(room, ['zap', p.id, r2(a.o[0]), r2(a.o[1]), r2(a.o[2]), r2(a.o[0] + a.d[0] * t), r2(a.o[1] + a.d[1] * t), r2(a.o[2] + a.d[2] * t), hp.q ? 1 : 0, r2(k)]);
     if (hp.q) hitPlayer(room, hp.q, p, B.dmg * (1 + k * 1.8), 'raio', full ? { stun: 0.6 } : null);
     return true;
   }
   const spd = B.spd * (1 + k * 0.15);
-  room.projs.push({
+  const ht = assistTarget(room, p, a, 0.2, spd * B.life);
+  room.projs.push({ home: ht ? ht.id : null,
     id: ++room.projSeq, t: p.el, el: p.el, owner: p.id, x: a.o[0], y: a.o[1], z: a.o[2],
     vx: a.d[0] * spd, vy: a.d[1] * spd + (B.grav ? 1.5 : 0), vz: a.d[2] * spd,
     r: B.r * (1 + k * 0.9), dmg: B.dmg * (1 + k * 1.3), die: room.time + B.life * (1 + k * 0.2), grav: (B.grav || 0) * (1 - k * 0.4), pierce: !!B.pierce,
@@ -355,6 +371,8 @@ function castSpecial(room, p) {
   const s = p.st;
   if (p.el === 'fogo') {
     const a = aimFor(p);
+    const mt = assistTarget(room, p, a, 0.28, 40);
+    if (mt) a.t = [mt.st.x + mt.st.vx * 0.6, mt.st.y + 1 + mt.st.vy * 0.3, mt.st.z + mt.st.vz * 0.6];
     let tx = a.t[0], tz = a.t[2];
     const dx = tx - s.x, dz = tz - s.z, d = Math.hypot(dx, dz);
     if (d > 36) { tx = s.x + dx / d * 36; tz = s.z + dz / d * 36; }
@@ -374,7 +392,8 @@ function castSpecial(room, p) {
   } else if (p.el === 'raio') {
     const a = aimFor(p);
     const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], 40);
-    const first = rayPlayers(room, p, a.o, a.d, wt, 0.55);
+    let first = rayPlayers(room, p, a.o, a.d, wt, 0.55);
+    if (!first.q) { const q = assistTarget(room, p, a, 0.14, 40); if (q) first = { q, t: 0 }; }
     const pts = [...a.o];
     if (first.q) {
       const hits = [first.q], dmgs = [26, 20, 15];
@@ -397,6 +416,8 @@ function castSpecial(room, p) {
     }
   } else if (p.el === 'terra') {
     const a = aimFor(p);
+    const et = assistTarget(room, p, a, 0.28, 36);
+    if (et) a.t = [et.st.x + et.st.vx * 0.4, et.st.y, et.st.z + et.st.vz * 0.4];
     let tx = a.t[0], tz = a.t[2];
     const dx = tx - s.x, dz = tz - s.z, d = Math.hypot(dx, dz);
     if (d > 32) { tx = s.x + dx / d * 32; tz = s.z + dz / d * 32; }
@@ -405,7 +426,10 @@ function castSpecial(room, p) {
     ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.45, 1]);
   } else if (p.el === 'vento') {
     const a = aimFor(p);
-    let dx = a.d[0], dz = a.d[2]; const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
+    let dx = a.d[0], dz = a.d[2];
+    const tt = assistTarget(room, p, a, 0.3, 26);
+    if (tt) { dx = tt.st.x - s.x; dz = tt.st.z - s.z; }
+    const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
     room.projs.push({ id: ++room.projSeq, t: 'tornado', owner: p.id, x: s.x + dx * 1.3, y: s.y - 0.6, z: s.z + dz * 1.3, vx: dx * 9, vy: 0, vz: dz * 9, r: 1.3, dmg: 7, die: room.time + 2.8, grav: 0, pierce: true, tornado: true, hitAt: new Map(), hit: new Set() });
   }
 }
@@ -435,10 +459,12 @@ function castDef(room, p) {
   ev(room, ['cast', p.id, 2]);
   if (p.el === 'fogo') {
     const a = aimFor(p);
+    const bt = assistTarget(room, p, a, 0.25, 30);
+    if (bt) { const c = chest(bt), L = Math.hypot(c[0] - a.o[0], c[1] - a.o[1], c[2] - a.o[2]) || 1; a.d = [(c[0] - a.o[0]) / L, (c[1] - a.o[1]) / L, (c[2] - a.o[2]) / L]; }
     for (let k = -3; k <= 3; k++) {
       const ang = k * 0.12, c = Math.cos(ang), sn = Math.sin(ang);
       const dx = a.d[0] * c + a.d[2] * sn, dz = -a.d[0] * sn + a.d[2] * c, dy = a.d[1] + (Math.abs(k) % 2 ? 0.04 : -0.02);
-      room.projs.push({ id: ++room.projSeq, t: 'brasa', el: 'fogo', owner: p.id, x: a.o[0], y: a.o[1], z: a.o[2], vx: dx * 30, vy: dy * 30, vz: dz * 30, r: 0.3, dmg: 8, die: t + 1.0, grav: 0, pierce: false, knock: 0, splash: 1.2, k: 0, hit: new Set() });
+      room.projs.push({ home: bt && Math.abs(k) <= 1 ? bt.id : null, id: ++room.projSeq, t: 'brasa', el: 'fogo', owner: p.id, x: a.o[0], y: a.o[1], z: a.o[2], vx: dx * 30, vy: dy * 30, vz: dz * 30, r: 0.3, dmg: 8, die: t + 1.0, grav: 0, pierce: false, knock: 0, splash: 1.2, k: 0, hit: new Set() });
     }
   } else if (p.el === 'gelo') {
     p.shield = 45; p.shieldUntil = t + 3.5;
@@ -507,6 +533,19 @@ function projLogic(room) {
         const nx = pr.x + pr.vx * dt, nz = pr.z + pr.vz * dt;
         if (boxAt(nx, pr.y + 0.8, nz, 0.5)) { pr.vx *= 0.2; pr.vz *= 0.2; } else { pr.x = nx; pr.z = nz; }
       } else {
+        // curva de leve em direção ao alvo (ajuda de mira, não vira míssil teleguiado)
+        if (pr.home) {
+          const q = room.players.get(pr.home);
+          if (q && q.alive) {
+            const c = chest(q), dx = c[0] - pr.x, dy = c[1] - pr.y, dz = c[2] - pr.z, L = Math.hypot(dx, dy, dz) || 1;
+            const sp = Math.hypot(pr.vx, pr.vy, pr.vz) || 1;
+            if ((dx * pr.vx + dy * pr.vy + dz * pr.vz) / (L * sp) > 0.55) {
+              const kk = Math.min(1, 3.2 * dt);
+              pr.vx += (dx / L * sp - pr.vx) * kk; pr.vy += (dy / L * sp - pr.vy) * kk; pr.vz += (dz / L * sp - pr.vz) * kk;
+              const n = Math.hypot(pr.vx, pr.vy, pr.vz) || 1; pr.vx *= sp / n; pr.vy *= sp / n; pr.vz *= sp / n;
+            } else pr.home = null;
+          }
+        }
         pr.vy -= pr.grav * dt;
         pr.x += pr.vx * dt; pr.y += pr.vy * dt; pr.z += pr.vz * dt;
         if (boxAt(pr.x, pr.y, pr.z, PR) || (pr.y <= 0 && pr.y > -1 && DM.inArena(pr.x, pr.z))) { explode(room, pr, owner, null); dead = true; break; }
@@ -564,7 +603,7 @@ function runeLogic(room) {
     if (r.at > room.time) return;
     for (const p of room.players.values()) {
       if (!p.alive || Math.hypot(p.st.x - R.x, p.st.z - R.z) > 1.6 || Math.abs(p.st.y - 0.4 - R.y) > 1.8) continue;
-      if (R.t === 'vida') { if (p.hp >= p.maxhp) continue; p.hp = Math.min(p.maxhp, p.hp + 45); p.burnUntil = 0; }
+      if (R.t === 'vida') { if (p.hp >= p.maxhp) continue; p.hp = Math.min(p.maxhp, p.hp + 70); p.burnUntil = 0; }
       else if (R.t === 'mana') { if (p.mana >= MANA_MAX && room.time >= p.specAt) continue; p.mana = MANA_MAX; p.specAt = Math.min(p.specAt, room.time); }
       else if (R.t === 'voo') { if (p.fastUntil > room.time + 6) continue; p.fastUntil = room.time + 8; }
       else p.powerUntil = room.time + 10;
@@ -745,6 +784,8 @@ function tick(room) {
     if (room.phase !== 'live') continue;
     if (p.alive) {
       p.mana = Math.min(MANA_MAX, p.mana + MANA_REGEN * DT);
+      // cura sozinho depois de 4 s sem levar dano
+      if (t - (p.hurtT || -99) > 4 && p.hp < p.maxhp) p.hp = Math.min(p.maxhp, p.hp + 12 * DT);
       if (t < p.burnUntil && t >= p.burnNext) { p.burnNext = t + 0.5; hitPlayer(room, p, room.players.get(p.burnBy) || null, 4, 'fogo', { dot: true }); }
     } else if (p.connected && p.respawnAt && t >= p.respawnAt) { p.respawnAt = 0; spawnPlayer(room, p); pushState(room); }
   }
