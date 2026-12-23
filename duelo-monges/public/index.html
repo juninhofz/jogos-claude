@@ -311,6 +311,7 @@ body.mobile .nt { font-size: 11px; } body.mobile .nt i { width: 46px; height: 5p
       <button class="btn red" id="resumeBtn" style="margin:10px 0;font-size:22px;padding:8px 30px">Jogar</button>
       <label class="lbl">Sensibilidade da mira: <span id="sensV"></span></label>
       <input type="range" id="sensIn" min="0.2" max="3" step="0.05" style="width:100%">
+      <label class="lbl" style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer"><input type="checkbox" id="assistIn" style="width:20px;height:20px"> Mira assistida (gruda um pouco no inimigo)</label>
       <div class="row" style="justify-content:center;margin-top:12px">
         <button class="btn small white hostOnly" id="toLobbyBtn">Voltar todos para a sala</button>
         <button class="btn small white" id="quitBtn">Sair da partida</button>
@@ -1458,7 +1459,8 @@ addEventListener('mouseup', (e) => { if (e.button === 0) mouseDown = false; if (
 cv.addEventListener('contextmenu', (e) => e.preventDefault());
 addEventListener('mousemove', (e) => {
   if (document.pointerLockElement !== cv) return;
-  const k = 0.0022 * sens;
+  const k = 0.0022 * sens * (aimAssist && aimFoe ? 0.78 : 1);
+  lookActiveT = performance.now();
   yaw -= e.movementX * k; pitch = clamp(pitch - e.movementY * k, -1.2, 1.05);
 });
 function lockPointer() { try { const r = cv.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch {} }
@@ -1472,6 +1474,9 @@ document.addEventListener('pointerlockchange', () => {
 $('#fullBtn').onclick = () => { goFull(); $('#pause').classList.add('hidden'); };
 $('#resumeBtn').onclick = () => { goFull(); audioInit(); $('#pause').classList.add('hidden'); if (!MOBILE) lockPointer(); };
 $('#sensIn').value = sens; $('#sensV').textContent = sens.toFixed(2);
+let aimAssist = localStorage.getItem('dm_assist') !== '0';
+$('#assistIn').checked = aimAssist;
+$('#assistIn').onchange = () => { aimAssist = $('#assistIn').checked; localStorage.setItem('dm_assist', aimAssist ? '1' : '0'); };
 $('#sensIn').oninput = () => { sens = +$('#sensIn').value; $('#sensV').textContent = sens.toFixed(2); localStorage.setItem('dm_sens', sens); };
 $('#quitBtn').onclick = () => { $('#pause').classList.add('hidden'); leave(); };
 $('#toLobbyBtn').onclick = () => { $('#pause').classList.add('hidden'); send({ t: 'tolobby' }); };
@@ -1505,7 +1510,39 @@ function lookMove(e) {
   touch.dx += e.clientX - l[0]; touch.dy += e.clientY - l[1];
   l[0] = e.clientX; l[1] = e.clientY;
 }
-let aimFoe = false;
+let aimFoe = false, lookActiveT = 0;
+// mira assistida (estilo dos jogos de tiro no celular): perto de um inimigo a mira é puxada
+// um pouco para ele e acompanha um pouco quando ele se mexe. Nunca trava: puxa no máximo
+// uma parte do caminho, mais forte quando você está mexendo a mira, e solta fora do cone.
+const _aimV = new THREE.Vector3();
+function applyAimAssist(dt) {
+  if (!aimAssist || !meAlive || !pred || phase !== 'live' || !me || me.mu <= 0) return;
+  let best = null, bestE = 1e9, bestDY = 0, bestDP = 0;
+  const cx = camPos.x, cy = camPos.y, cz = camPos.z;
+  for (const [id, m] of avatars) {
+    if (!m.g.visible || m.deadT >= 0 || isAlly(id)) continue;
+    const p = m.g.position, tx = p.x, ty = p.y + 1.0, tz = p.z;
+    const dx = tx - cx, dy = ty - cy, dz = tz - cz, h = Math.hypot(dx, dz), d = Math.hypot(h, dy);
+    if (d > 48 || d < 1.5) continue;
+    const wy = Math.atan2(-dx, -dz), wp = Math.atan2(dy, h);
+    let ey = wy - yaw; while (ey > Math.PI) ey -= 2 * Math.PI; while (ey < -Math.PI) ey += 2 * Math.PI;
+    const ep = wp - pitch, err = Math.hypot(ey * Math.cos(pitch), ep);
+    // cone: um pouco maior que o corpo do monge naquela distância
+    const cone = clamp(Math.atan(1.3 / d) + 0.05, 0.08, 0.26);
+    if (err > cone || err >= bestE) continue;
+    if (DM.rayWorld(cx, cy, cz, dx / d, dy / d, dz / d, d) < d - 0.6) continue;
+    best = m; bestE = err; bestDY = ey; bestDP = ep;
+    best.cone = cone;
+  }
+  if (!best) return;
+  // força: some na borda do cone e perto do centro (não "gruda" de vez)
+  const edge = 1 - bestE / best.cone, inner = clamp(bestE / 0.012, 0, 1);
+  const active = performance.now() - lookActiveT < 250 || Math.hypot(pred.vx, pred.vz) > 3;
+  const k = (MOBILE ? (active ? 3.4 : 1.6) : (active ? 1.6 : 0.6)) * edge * inner;
+  const a = Math.min(0.35, k * dt), maxStep = 0.9 * dt; // no máximo ~50 graus por segundo
+  yaw += clamp(bestDY * a, -maxStep, maxStep);
+  pitch = clamp(pitch + clamp(bestDP * a, -maxStep, maxStep), -1.2, 1.05);
+}
 function applyTouchLook(dt) {
   if (!touch.dx && !touch.dy) return;
   const a = Math.min(1, dt * 28), mx = touch.dx * a, my = touch.dy * a;
@@ -1513,7 +1550,8 @@ function applyTouchLook(dt) {
   if (Math.abs(touch.dx) < 0.05) touch.dx = 0; if (Math.abs(touch.dy) < 0.05) touch.dy = 0;
   // curva: movimentos pequenos são precisos, grandes viram rápido
   const sp = Math.hypot(mx, my) / Math.max(dt, 0.001), boost = clamp(0.8 + sp / 2500, 0.8, 1.6);
-  const k = TSENS() * boost * (aimFoe ? 0.62 : 1);
+  const k = TSENS() * boost * (aimAssist && aimFoe ? 0.62 : 1);
+  lookActiveT = performance.now();
   yaw -= mx * k; pitch = clamp(pitch - my * k * 0.85, -1.2, 1.05);
 }
 const tz = $('#touch');
@@ -1732,6 +1770,7 @@ function frame() {
   if (acc > 0.35) acc = 0.35;
   const batch = [];
   if (MOBILE) applyTouchLook(dt);
+  applyAimAssist(dt);
   while (acc >= DT) { acc -= DT; doStep(batch); }
   const renderTick = tickClock - INTERP;
   for (const b of batch) outBatch.push(b);
