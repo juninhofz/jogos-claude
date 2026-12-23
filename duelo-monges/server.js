@@ -39,9 +39,9 @@ const rooms = new Map();
 const MAX_PLAYERS = 12;
 const MODES = { ffa: 'Todos contra todos', tdm: 'Sol contra Lua' };
 const DIFFS = {
-  facil: { turn: 3.5, react: 0.7, err: 1.6, lead: 0.3, spec: 0.01, dodge: 0.1, label: 'Fácil' },
-  normal: { turn: 7, react: 0.4, err: 0.8, lead: 0.75, spec: 0.03, dodge: 0.35, label: 'Normal' },
-  dificil: { turn: 12, react: 0.22, err: 0.35, lead: 1, spec: 0.06, dodge: 0.6, label: 'Difícil' }
+  facil: { turn: 3, react: 0.95, err: 2.4, lead: 0.2, spec: 0.008, dodge: 0.05, dmg: 0.5, spd: 0.8, label: 'Fácil' },
+  normal: { turn: 5.5, react: 0.6, err: 1.4, lead: 0.5, spec: 0.018, dodge: 0.2, dmg: 0.72, spd: 0.9, label: 'Normal' },
+  dificil: { turn: 12, react: 0.22, err: 0.35, lead: 1, spec: 0.06, dodge: 0.6, dmg: 1, spd: 1, label: 'Difícil' }
 };
 const RESPAWN = 3, PROTECT = 1.5, RUNE_RESPAWN = 18;
 const rid = (n) => Array.from({ length: n }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');
@@ -281,6 +281,7 @@ function hitPlayer(room, v, a, dmg, el, o) {
     else if (el === 'gelo' && burning && !o.freeze) { dmg += 6; v.burnUntil = 0; combo = 'Vapor!'; }
     if (a && a.powerUntil > t) dmg *= 1.35;
   }
+  if (a && a.bot && !v.bot) dmg *= (DIFFS[room.settings.diff] || DIFFS.normal).dmg;
   dmg = Math.max(1, Math.round(dmg));
   // escudo de gelo: segura o dano e ninguém empurra
   if (v.shield > 0 && t < v.shieldUntil) {
@@ -350,15 +351,16 @@ function castBasic(room, p, k) {
   if (B.kind === 'zap') {
     const range = B.range * (1 + k * 0.3);
     const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], range);
-    let hp = rayPlayers(room, p, a.o, a.d, wt, 0.1 + k * 0.35);
-    if (!hp.q) { const q = assistTarget(room, p, a, 0.07 + k * 0.04, range); if (q) { const c = chest(q), L = Math.hypot(c[0] - a.o[0], c[1] - a.o[1], c[2] - a.o[2]); a.d = [(c[0] - a.o[0]) / L, (c[1] - a.o[1]) / L, (c[2] - a.o[2]) / L]; hp = { q, t: L }; } }
+    let hp = rayPlayers(room, p, a.o, a.d, wt, (p.bot ? 0.1 : 0.4) + k * 0.35);
+    if (!hp.q) { const q = assistTarget(room, p, a, (p.bot ? 0.07 : 0.13) + k * 0.04, range); if (q) { const c = chest(q), L = Math.hypot(c[0] - a.o[0], c[1] - a.o[1], c[2] - a.o[2]); a.d = [(c[0] - a.o[0]) / L, (c[1] - a.o[1]) / L, (c[2] - a.o[2]) / L]; hp = { q, t: L }; } }
     const t = hp.q ? hp.t : wt;
     ev(room, ['zap', p.id, r2(a.o[0]), r2(a.o[1]), r2(a.o[2]), r2(a.o[0] + a.d[0] * t), r2(a.o[1] + a.d[1] * t), r2(a.o[2] + a.d[2] * t), hp.q ? 1 : 0, r2(k)]);
     if (hp.q) hitPlayer(room, hp.q, p, B.dmg * (1 + k * 1.8), 'raio', full ? { stun: 0.6 } : null);
     return true;
   }
   const spd = B.spd * (1 + k * 0.15);
-  const ht = assistTarget(room, p, a, 0.2 + (p.el === 'terra' ? 0.15 : 0), spd * B.life * 1.3);
+  const ht = assistTarget(room, p, a, (p.bot ? 0.2 : 0.38) + (p.el === 'terra' ? 0.15 : 0), spd * B.life * 1.3);
+  const hb = p.bot ? 0 : 0.45;
   if (p.el === 'terra') {
     // a pedra é arrancada do chão perto do alvo e sobe com tudo nele
     let tx, ty, tz;
@@ -371,12 +373,12 @@ function castBasic(room, p, k) {
       let dx = tx - ox, dy = ty - oy, dz = tz - oz; const L = Math.hypot(dx, dy, dz) || 1; dx /= L; dy /= L; dz /= L;
       const v = 30 * (1 + k * 0.2);
       ev(room, ['rock', r2(ox), r2(oy), r2(oz), r2(k)]);
-      room.projs.push({ home: ht ? ht.id : null, homeK: 4 + k * 3, id: ++room.projSeq, t: 'terra', el: 'terra', owner: p.id, x: ox, y: oy, z: oz, vx: dx * v, vy: dy * v, vz: dz * v,
+      room.projs.push({ hb, home: ht ? ht.id : null, homeK: (p.bot ? 4 : 7) + k * 3, id: ++room.projSeq, t: 'terra', el: 'terra', owner: p.id, x: ox, y: oy, z: oz, vx: dx * v, vy: dy * v, vz: dz * v,
         r: B.r * (1 + k * 0.9), dmg: B.dmg * (1 + k * 1.3), die: room.time + 1.6, grav: 0, pierce: false, knock: (B.knock || 0) * (1 + k * 0.8) + (full ? 4 : 0), splash: 1.2 + k, k, full, hit: new Set() });
       return true;
     }
   }
-  room.projs.push({ homeK: 3.2 + k * 3, home: ht ? ht.id : null,
+  room.projs.push({ hb, homeK: (p.bot ? 3.2 : 6) + k * 3, home: ht ? ht.id : null,
     id: ++room.projSeq, t: p.el, el: p.el, owner: p.id, x: a.o[0], y: a.o[1], z: a.o[2],
     vx: a.d[0] * spd, vy: a.d[1] * spd + (B.grav ? 1.5 : 0), vz: a.d[2] * spd,
     r: B.r * (1 + k * 0.9), dmg: B.dmg * (1 + k * 1.3), die: room.time + B.life * (1 + k * 0.2), grav: (B.grav || 0) * (1 - k * 0.4), pierce: !!B.pierce,
@@ -584,7 +586,7 @@ function projLogic(room) {
           }
           continue;
         }
-        if (segDist(pr.x, pr.y, pr.z, q) >= pr.r + 0.45) continue;
+        if (segDist(pr.x, pr.y, pr.z, q) >= pr.r + 0.45 + (pr.hb || 0)) continue;
         if (pr.pierce) {
           if (pr.hit.has(q.id)) continue;
           pr.hit.add(q.id);
@@ -643,7 +645,7 @@ function runeLogic(room) {
 function moveMul(room, p) {
   const t = room.time;
   if (room.phase !== 'live' || t < p.frozenUntil || t < p.stunUntil) return 0;
-  return (t < p.slowUntil ? 0.6 : 1) * (t < p.fastUntil ? 1.35 : 1);
+  return (t < p.slowUntil ? 0.6 : 1) * (t < p.fastUntil ? 1.35 : 1) * (p.bot ? (DIFFS[room.settings.diff] || DIFFS.normal).spd : 1);
 }
 function processInput(room, p, inp) {
   p.ack = inp.seq;
@@ -701,7 +703,8 @@ function botThink(room, b) {
       if (d > 60) continue;
       const fov = Math.abs(angDiff(yawTo(q.st.x - s.x, q.st.z - s.z), b.yaw)) < 1.5 || d < 8 || (ai.alertId === q.id && t - ai.alertAt < 2.5) || ai.tid === q.id;
       if (!fov || !visible(room, b, q)) continue;
-      const sc = d + q.hp * 0.05 - (ai.alertId === q.id ? 6 : 0);
+      let sc = d + q.hp * 0.05 - (ai.alertId === q.id ? 6 : 0);
+      if (!q.bot && room.settings.diff !== 'dificil') { let n = 0; for (const o of room.players.values()) if (o.bot && o !== b && o.ai.tid === q.id) n++; sc += 6 + n * 12; }
       if (sc < bs) { bs = sc; best = q; }
     }
     if (best && best.id !== ai.tid) { ai.tid = best.id; ai.reactUntil = t + D.react * (0.7 + Math.random() * 0.6); ai.err = [(Math.random() - 0.5) * 2, (Math.random() - 0.5), (Math.random() - 0.5) * 2]; }
