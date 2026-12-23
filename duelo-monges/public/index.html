@@ -1140,20 +1140,21 @@ function syncWalls(list) {
   DM.DYN.length = 0;
   const seen = new Set();
   for (const w of list) {
-    const [id, x, y, z, yw, mask, left] = w;
-    for (const b of DM.wallBoxes(x, y, z, yw, mask)) DM.DYN.push(b);
+    const [id, x, y, z, yw, mask, left, , wh] = w, h = wh || DM.WALL_H;
+    for (const b of DM.wallBoxes(x, y, z, yw, mask, h)) DM.DYN.push(b);
     seen.add(id);
     let v = wallVis.get(id);
     if (!v && scene) {
       const g = new THREE.Group();
-      DM.wallBoxes(x, y, z, yw, mask).forEach((b, k) => {
+      DM.wallBoxes(x, y, z, yw, mask, h).forEach((b, k) => {
         const mm = new THREE.Mesh(wallGeo, wallMat);
-        mm.position.set((b[0] + b[3]) / 2 - x, DM.WALL_H / 2, (b[2] + b[5]) / 2 - z);
+        mm.scale.y = h / DM.WALL_H;
+        mm.position.set((b[0] + b[3]) / 2 - x, h / 2, (b[2] + b[5]) / 2 - z);
         mm.rotation.y = yw + (k % 2 ? 0.08 : -0.06);
         g.add(mm);
       });
       g.position.set(x, y, z); g.scale.y = 0.05; scene.add(g);
-      v = { g, t: 0 }; wallVis.set(id, v);
+      v = { g, t: 0, x, y, z, h }; wallVis.set(id, v);
     }
     if (v) v.left = left;
   }
@@ -1162,7 +1163,9 @@ function syncWalls(list) {
 function updateWalls(dt) {
   for (const v of wallVis.values()) {
     v.t += dt;
-    v.g.scale.y = Math.min(1, 0.05 + v.t * 5);
+    const rise = Math.min(1, v.t / 0.4);
+    v.g.scale.y = Math.max(0.02, 1 - Math.pow(1 - rise, 3));
+    if (rise < 1 && Math.random() < dt * 40) spawnP(v.x + (Math.random() - 0.5) * 6, v.y + 0.3, v.z + (Math.random() - 0.5) * 6, { c: 0xa58a66, s: 0.8, s1: 2, life: 0.7, puff: 1, op: 0.7, vy: 2 });
     if (v.left < 0.6) v.g.position.y += (Math.random() - 0.5) * 0.04;
   }
 }
@@ -1184,6 +1187,7 @@ function onEvent(e) {
       m.castT = 0.28;
       const [vol, pan] = spatial(m.g.position.x, m.g.position.z);
       if (kind === 0 || m.el !== 'raio') sndCast(m.el, vol * (kind ? 1.3 : 0.8 + (e[3] || 0) * 0.6), pan);
+      if (kind === 0 && m.el === 'terra') { const q = m.g.position; rockFromGround(q.x - Math.sin(m.g.rotation.y) * 0.35, q.y + 1.85, q.z - Math.cos(m.g.rotation.y) * 0.35, (e[3] || 0) > 0.5); }
       break;
     }
     case 'zap': {
@@ -1213,7 +1217,14 @@ function onEvent(e) {
       break;
     }
     case 'warn': {
-      const [, x, y, z, secs] = e;
+      const [, x, y, z, secs, kind] = e;
+      if (kind === 1) {
+        const ring = new THREE.Mesh(new THREE.RingGeometry(4.2, 4.8, 40), new THREE.MeshBasicMaterial({ color: 0x8a5a2a, transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide }));
+        ring.rotation.x = -Math.PI / 2; ring.position.set(x, y + 0.07, z);
+        addFx(ring, secs, (k) => { ring.material.opacity = 0.5 + Math.sin(k * 30) * 0.3; if (Math.random() < 0.5) spawnP(x + (Math.random() - 0.5) * 8, y + 0.2, z + (Math.random() - 0.5) * 8, { c: 0xa58a66, s: 0.6, s1: 1.4, life: 0.5, puff: 1, op: 0.6, vy: 1.5 }); });
+        const [vol, pan] = spatial(x, z); noise(secs, 'lowpass', 120, 0.5, 0.9 * Math.max(0.3, vol), pan, 0.05);
+        break;
+      }
       const ring = new THREE.Mesh(new THREE.RingGeometry(3.6, 4.2, 40), new THREE.MeshBasicMaterial({ color: 0xff4a2a, transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide }));
       ring.rotation.x = -Math.PI / 2; ring.position.set(x, y + 0.07, z);
       const fill = new THREE.Mesh(new THREE.CircleGeometry(4.2, 40), new THREE.MeshBasicMaterial({ color: 0xff6a2a, transparent: true, opacity: 0.25, depthWrite: false, side: THREE.DoubleSide }));
@@ -1260,6 +1271,12 @@ function onEvent(e) {
         const dx = e[5], dy = e[6], dz = e[7];
         for (let i = 0; i < 26; i++) { const sp = 18 + Math.random() * 10, j = 0.28; spawnP(x + dx, y + dy, z + dz, { c: 0xffffff, s: 0.5, s1: 1.6, life: 0.55, vx: (dx + (Math.random() - 0.5) * j * 2) * sp, vy: (dy + (Math.random() - 0.5) * j * 2) * sp, vz: (dz + (Math.random() - 0.5) * j * 2) * sp, puff: 1, op: 0.55, drag: 2 }); }
         noise(0.5, 'bandpass', 700, 0.6, 1.0 * vol, pan, 0.02, 2500);
+      } else if (kind === 'erupt') {
+        eruptFx(x, y, z);
+        burst(x, y + 0.5, z, 26, { c: 0xa58a66, s: 1.2, s1: 2.6, life: 1.1, sp: 7, puff: 1, op: 0.7, up: 3 });
+        burst(x, y + 1, z, 16, { c: 0x6b4a34, s: 0.35, s1: 0.25, life: 1.0, sp: 9, up: 10, g: 16 });
+        noise(1.0, 'lowpass', 160, 0.5, 1.5 * Math.max(0.3, vol), pan, 0.005); tone(50, 0.9, 0.6 * vol, 'sine', pan, 30);
+        if (d < 18) shake = Math.min(1, shake + (1 - d / 18) * 0.9);
       } else if (kind === 'tremor') {
         ringFx(x, y, z, 0xc9a06a, 6.8, 0.5);
         for (let i = 0; i < 14; i++) { const a = i / 14 * Math.PI * 2, r = 2 + Math.random() * 4; spikeFx(x + Math.cos(a) * r, y, z + Math.sin(a) * r); }
@@ -1339,6 +1356,39 @@ function onEvent(e) {
     }
     case 'msg': showBanner(esc(e[1]), '', 2.4); tone(660, 0.25, 0.35, 'triangle'); break;
   }
+}
+// espinhos de pedra saindo do chão (Erupção da terra)
+let spikeGeo = null;
+function eruptFx(x, y, z) {
+  if (!spikeGeo) spikeGeo = jitter(new THREE.ConeGeometry(1, 1, 6, 3), 0.08, 0.45);
+  const g = new THREE.Group(); g.position.set(x, y, z);
+  const list = [];
+  for (let i = 0; i < 11; i++) {
+    const a = i / 11 * Math.PI * 2 + Math.random() * 0.4, r = i === 0 ? 0 : 1.2 + Math.random() * 3.2;
+    const h = i === 0 ? 14 : 6 + Math.random() * 7, w = 0.6 + Math.random() * 0.5;
+    const m = new THREE.Mesh(spikeGeo, lam(i % 3 ? 0x8a6a45 : 0x6e5a46));
+    m.scale.set(w, h, w); m.position.set(Math.cos(a) * r, -h / 2, Math.sin(a) * r);
+    m.rotation.set((Math.random() - 0.5) * 0.35, Math.random() * 3, (Math.random() - 0.5) * 0.35);
+    g.add(m); list.push({ m, h, d: Math.random() * 0.08 });
+  }
+  addFx(g, 1.6, (k) => {
+    const t = k * 1.6;
+    for (const o of list) {
+      const up = clamp((t - o.d) / 0.16, 0, 1), down = clamp((t - 1.1) / 0.5, 0, 1);
+      o.m.position.y = -o.h / 2 + (1 - Math.pow(1 - up, 3)) * o.h * 0.98 - down * o.h;
+    }
+  });
+}
+// pedra arrancada do chão subindo até o cajado (pedrada da terra)
+function rockFromGround(tx, ty, tz, big) {
+  const down = DM.rayWorld(tx, ty, tz, 0, -1, 0, 40), gy = ty - down;
+  if (down >= 40) return;
+  burst(tx, gy + 0.2, tz, big ? 10 : 6, { c: 0xa58a66, s: 0.7, s1: 1.5, life: 0.6, sp: 2.5, puff: 1, op: 0.7 });
+  burst(tx, gy + 0.2, tz, 5, { c: 0x6b4a34, s: 0.25, s1: 0.2, life: 0.5, sp: 3, up: 5, g: 14 });
+  const m = new THREE.Mesh(new THREE.DodecahedronGeometry(big ? 0.55 : 0.38, 0), lam(0x8a6a45));
+  m.position.set(tx, gy, tz);
+  const dur = Math.min(0.22, 0.06 + down * 0.012);
+  addFx(m, dur, (k, dt) => { m.position.y = gy + (ty - gy) * k; m.rotation.x += dt * 12; if (Math.random() < 0.6) spawnP(m.position.x, m.position.y, m.position.z, { c: 0xa58a66, s: 0.35, s1: 0.7, life: 0.35, puff: 1, op: 0.5 }); });
 }
 function spikeFx(x, y, z) {
   const m = new THREE.Mesh(new THREE.ConeGeometry(0.35 + Math.random() * 0.25, 1.4 + Math.random(), 5), lam(0x8a6a45));
@@ -1434,9 +1484,9 @@ const touch = { stickId: null, sx: 0, sy: 0, jx: 0, jy: 0, look: new Map(), atk:
 const TSENS = () => 0.0058 * sens;
 function bindBtn(id, down, up) {
   const el = $(id);
-  el.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); audioInit(); goFull(); el.setPointerCapture(e.pointerId); el.classList.add('on'); down(e); });
+  el.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); audioInit(); goFull(); try { el.setPointerCapture(e.pointerId); } catch {} el.classList.add('on'); down(e); });
   const end = (e) => { el.classList.remove('on'); if (up) up(e); };
-  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end); el.addEventListener('lostpointercapture', end);
 }
 bindBtn('#bAtk', (e) => { touch.atk = true; touch.look.set(e.pointerId, [e.clientX, e.clientY]); }, (e) => { touch.atk = false; touch.look.delete(e.pointerId); });
 $('#bAtk').addEventListener('pointermove', (e) => lookMove(e));
@@ -1469,11 +1519,12 @@ function applyTouchLook(dt) {
 const tz = $('#touch');
 tz.addEventListener('pointerdown', (e) => {
   audioInit(); goFull();
-  if (e.clientX < innerWidth * 0.42 && touch.stickId === null) {
+  // lado esquerdo sempre assume o joystick (mesmo se o dedo anterior "sumiu" sem avisar)
+  if (e.clientX < innerWidth * 0.42 && (touch.stickId === null || !touchAlive(touch.stickId))) {
     touch.stickId = e.pointerId; touch.sx = e.clientX; touch.sy = e.clientY; touch.jx = touch.jy = 0;
     const st = $('#stick'); st.style.left = e.clientX + 'px'; st.style.top = e.clientY + 'px'; st.classList.remove('hidden'); st.firstChild.style.transform = '';
   } else touch.look.set(e.pointerId, [e.clientX, e.clientY]);
-  tz.setPointerCapture(e.pointerId);
+  try { tz.setPointerCapture(e.pointerId); } catch {}
 });
 tz.addEventListener('pointermove', (e) => {
   if (e.pointerId === touch.stickId) {
@@ -1485,7 +1536,26 @@ tz.addEventListener('pointermove', (e) => {
 });
 const tEnd = (e) => { if (e.pointerId === touch.stickId) { touch.stickId = null; touch.jx = touch.jy = 0; $('#stick').classList.add('hidden'); } touch.look.delete(e.pointerId); };
 addEventListener('blur', () => { touch.atk = touch.spec = touch.dash = touch.up = touch.down = touch.def = false; });
-tz.addEventListener('pointerup', tEnd); tz.addEventListener('pointercancel', tEnd);
+tz.addEventListener('pointerup', tEnd); tz.addEventListener('pointercancel', tEnd); tz.addEventListener('lostpointercapture', tEnd);
+// trava de segurança: o celular às vezes não avisa que o dedo saiu (tela cheia, gesto do sistema).
+// Quando não sobra nenhum dedo na tela, solta tudo: joystick, mira e botões.
+const fingers = new Map();
+document.addEventListener('pointerdown', (e) => { if (e.pointerType !== 'mouse') fingers.set(e.pointerId, performance.now()); }, true);
+document.addEventListener('pointermove', (e) => { if (fingers.has(e.pointerId)) fingers.set(e.pointerId, performance.now()); }, true);
+const fingerUp = (e) => fingers.delete(e.pointerId);
+document.addEventListener('pointerup', fingerUp, true); document.addEventListener('pointercancel', fingerUp, true);
+function touchAlive(id) { return fingers.has(id); }
+function releaseAllTouch() {
+  touch.stickId = null; touch.jx = touch.jy = 0; touch.look.clear(); touch.dx = touch.dy = 0;
+  touch.atk = touch.spec = touch.dash = touch.up = touch.down = touch.def = false;
+  $('#stick').classList.add('hidden');
+  document.querySelectorAll('.tb.on').forEach((b) => b.classList.remove('on'));
+  fingers.clear();
+}
+const touchCheck = (e) => { if (!e.touches || e.touches.length === 0) releaseAllTouch(); };
+document.addEventListener('touchend', touchCheck, true); document.addEventListener('touchcancel', touchCheck, true);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllTouch(); });
+document.addEventListener('fullscreenchange', () => setTimeout(() => { if (!fingers.size) releaseAllTouch(); }, 50));
 
 function readInput() {
   let f = 0, s = 0, fl = 0;
@@ -1545,6 +1615,7 @@ function localCast(st, k) {
   sndCast(el, 0.9 + k * 0.6, 0);
   if (k >= 1) { tone(220, 0.25, 0.35, 'triangle', 0, 660); shake = Math.min(0.6, shake + 0.25); }
   const a = DM.aim(st, yaw, pitch);
+  if (el === 'terra') rockFromGround(a.o[0], a.o[1], a.o[2], k > 0.5);
   if (B.kind === 'zap') {
     const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], B.range * (1 + k * 0.3));
     let t = wt;
@@ -1886,7 +1957,7 @@ function updateHud() {
   $('#netwarn').classList.toggle('hidden', performance.now() - lastMsgAt < 1500);
   killFeed = killFeed.filter((f) => (f.t -= 0.1) > 0); renderFeed();
 }
-const SHORT = { fogo: ['METEORO', 'BRASAS'], gelo: ['NOVA', 'ESCUDO'], raio: ['CORRENTE', 'TELEPORTE'], terra: ['TREMOR', 'PAREDE'], vento: ['TORNADO', 'RAJADA'] };
+const SHORT = { fogo: ['METEORO', 'BRASAS'], gelo: ['NOVA', 'ESCUDO'], raio: ['CORRENTE', 'TELEPORTE'], terra: ['ERUPÇÃO', 'PAREDE'], vento: ['TORNADO', 'RAJADA'] };
 const DEF_IC = { fogo: 'fan', gelo: 'shield', raio: 'blink', terra: 'wall', vento: 'gust' };
 function updateHudFast(dt) {
   // anel de carga em volta da mira

@@ -396,12 +396,13 @@ function castSpecial(room, p) {
       ev(room, ['chain', p.id, pts.map(r2)]);
     }
   } else if (p.el === 'terra') {
-    for (const q of room.players.values()) {
-      if (!q.alive || sameTeam(room, p, q)) continue;
-      const dx = q.st.x - s.x, dz = q.st.z - s.z, dy = q.st.y - s.y, d = Math.hypot(dx, dz), d3 = Math.hypot(dx, dy, dz);
-      if (d3 < 7) hitPlayer(room, q, p, 26, 'terra', { knock: [d > 0.1 ? dx : 1, d > 0.1 ? dz : 0, 13, clamp(dy, -1, 1) * 6 + 3], stun: 0.4 });
-    }
-    ev(room, ['boom', 'tremor', r2(s.x), r2(s.y), r2(s.z)]);
+    const a = aimFor(p);
+    let tx = a.t[0], tz = a.t[2];
+    const dx = tx - s.x, dz = tz - s.z, d = Math.hypot(dx, dz);
+    if (d > 32) { tx = s.x + dx / d * 32; tz = s.z + dz / d * 32; }
+    const ty = groundY(tx, tz);
+    room.pend.push({ k: 'erupt', x: tx, y: ty, z: tz, at: room.time + 0.45, owner: p.id });
+    ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.45, 1]);
   } else if (p.el === 'vento') {
     const a = aimFor(p);
     let dx = a.d[0], dz = a.d[2]; const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
@@ -445,16 +446,17 @@ function castDef(room, p) {
     ev(room, ['boom', 'shield', r2(s.x), r2(s.y), r2(s.z)]);
   } else if (p.el === 'terra') {
     const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
-    const cx = s.x + fx * 3.4, cz = s.z + fz * 3.4, y0 = Math.max(0, s.y - 1.4);
+    const cx = s.x + fx * 3.4, cz = s.z + fz * 3.4, y0 = groundY(cx, cz);
+    const h = clamp(s.y + 3.4 - y0, DM.WALL_H, 32);
     let mask = 0;
-    const all = DM.wallBoxes(cx, y0, cz, p.yaw);
+    const all = DM.wallBoxes(cx, y0, cz, p.yaw, undefined, h);
     all.forEach((b, k) => {
       for (const q of room.players.values()) if (q.alive && q.st.x + 0.5 > b[0] && q.st.x - 0.5 < b[3] && q.st.z + 0.5 > b[2] && q.st.z - 0.5 < b[5] && q.st.y + 1.9 > b[1] && q.st.y - 0.5 < b[4]) return;
       mask |= 1 << k;
     });
     const mine = room.walls.filter((w) => w.owner === p.id);
     if (mine.length >= 2) room.walls.splice(room.walls.indexOf(mine[0]), 1);
-    room.walls.push({ id: ++room.projSeq, owner: p.id, x: cx, y: y0, z: cz, yaw: p.yaw, mask, until: t + 6, boxes: DM.wallBoxes(cx, y0, cz, p.yaw, mask) });
+    room.walls.push({ id: ++room.projSeq, owner: p.id, x: cx, y: y0, z: cz, yaw: p.yaw, mask, h, until: t + 6, boxes: DM.wallBoxes(cx, y0, cz, p.yaw, mask, h) });
     ev(room, ['boom', 'wall', r2(cx), r2(y0), r2(cz)]);
   } else if (p.el === 'vento') {
     const a = aimFor(p), o = [s.x, s.y + 1, s.z], d = DM.dirFrom(p.yaw, p.pitch);
@@ -538,6 +540,16 @@ function projLogic(room) {
     if (room.time < m.at) continue;
     room.pend.splice(i, 1);
     const owner = room.players.get(m.owner) || null;
+    if (m.k === 'erupt') {
+      // espinhos de 14 m: pega quem estiver em cima da área, até bem alto
+      for (const q of room.players.values()) {
+        if (!q.alive || q.id === m.owner || (owner && sameTeam(room, owner, q))) continue;
+        const dx = q.st.x - m.x, dz = q.st.z - m.z, d = Math.hypot(dx, dz);
+        if (d < 4.8 && q.st.y - m.y < 14 && q.st.y - m.y > -1) hitPlayer(room, q, owner, 28, 'terra', { knock: [d > 0.1 ? dx : 1, d > 0.1 ? dz : 0, 6, 13], stun: 0.5 });
+      }
+      ev(room, ['boom', 'erupt', r2(m.x), r2(m.y), r2(m.z)]);
+      continue;
+    }
     for (const q of room.players.values()) {
       if (!q.alive || q.id === m.owner || (owner && sameTeam(room, owner, q))) continue;
       const dx = q.st.x - m.x, dz = q.st.z - m.z, d = Math.hypot(dx, q.st.y + 0.9 - m.y, dz);
@@ -645,7 +657,7 @@ function botThink(room, b) {
       if (b.el === 'fogo' && d3 < 34) spec = true;
       else if (b.el === 'gelo' && d3 < 4.8) spec = true;
       else if (b.el === 'raio' && d3 < 30 && Math.abs(angDiff(wantYaw, b.yaw)) < 0.12) spec = true;
-      else if (b.el === 'terra' && d3 < 6.2) spec = true;
+      else if (b.el === 'terra' && d3 < 30 && tgt.st.y - groundY(tgt.st.x, tgt.st.z) < 12 && facing) spec = true;
       else if (b.el === 'vento' && dh < 16 && Math.abs(dy) < 3) spec = true;
     }
     if (b.mana >= E.def.mana && t >= b.defAt && t > ai.reactUntil && !spec && Math.random() < D.spec * 4) {
@@ -755,7 +767,7 @@ function snapshot(room) {
   const common = {
     t: 's', k: room.tick, ph: room.phase, tl: r2(Math.max(0, room.phaseEnd - t)), sc: room.scores, p: ps, e: room.events,
     pr: (room.projs || []).map((q) => [q.id, PROJ_IDS.indexOf(q.t), r2(q.x), r2(q.y), r2(q.z), q.owner, r2(q.k || 0)]),
-    wl: (room.walls || []).map((w) => [w.id, r2(w.x), r2(w.y), r2(w.z), r2(w.yaw), w.mask, r2(Math.max(0, w.until - t)), w.owner]),
+    wl: (room.walls || []).map((w) => [w.id, r2(w.x), r2(w.y), r2(w.z), r2(w.yaw), w.mask, r2(Math.max(0, w.until - t)), w.owner, r2(w.h)]),
     ru: (room.runes || []).map((r) => (r.at <= t ? 1 : 0))
   };
   for (const p of room.players.values()) {

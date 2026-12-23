@@ -134,12 +134,13 @@
 
   // parede de pedra: 5 blocos lado a lado, virada para onde o monge olhava (mask = quais blocos existem)
   const WALL_N = 5, WALL_GAP = 1.25, WALL_HALF = 0.68, WALL_H = 4.4;
-  function wallBoxes(cx, y0, cz, yaw, mask) {
+  function wallBoxes(cx, y0, cz, yaw, mask, h) {
+    h = h || WALL_H;
     const rx = Math.cos(yaw), rz = -Math.sin(yaw), out = [];
     for (let k = 0; k < WALL_N; k++) {
       if (mask !== undefined && !(mask & (1 << k))) continue;
       const o = (k - (WALL_N - 1) / 2) * WALL_GAP, x = cx + rx * o, z = cz + rz * o;
-      out.push([x - WALL_HALF, y0, z - WALL_HALF, x + WALL_HALF, y0 + WALL_H, z + WALL_HALF, 'w']);
+      out.push([x - WALL_HALF, y0, z - WALL_HALF, x + WALL_HALF, y0 + h, z + WALL_HALF, 'w']);
     }
     return out;
   }
@@ -225,7 +226,7 @@
     terra: {
       name: 'Terra', color: 0xc9a06a, css: '#8A6A3A', robe: 0x6f7f35, robeDark: 0x4d5a22, hp: 125, dash: 1.9,
       basic: { name: 'Pedrada', kind: 'proj', spd: 25, dmg: 21, rate: 0.72, r: 0.5, life: 1.8, grav: 7, knock: 6 },
-      spec: { name: 'Tremor', mana: 40, cd: 6, desc: 'Onda de choque que joga longe quem estiver perto' },
+      spec: { name: 'Erupção', mana: 40, cd: 6, desc: 'Espinhos de pedra saem do chão onde você mirar e jogam para o alto' },
       def: { name: 'Parede de pedra', mana: 30, cd: 8, desc: 'Levanta uma parede que segura magias e monges' },
       desc: 'Mais vida e golpes pesados que empurram. Esmaga quem estiver atordoado.'
     },
