@@ -332,6 +332,7 @@ function projHitOpts(pr) {
   }
   return o;
 }
+const s0x = (p) => p.st.x, s0z = (p) => p.st.z;
 function castBasic(room, p, k) {
   if (room.time < p.nextBasic) return false;
   k = clamp(+k || 0, 0, 1);
@@ -350,8 +351,25 @@ function castBasic(room, p, k) {
     return true;
   }
   const spd = B.spd * (1 + k * 0.15);
-  const ht = assistTarget(room, p, a, 0.2, spd * B.life);
-  room.projs.push({ home: ht ? ht.id : null,
+  const ht = assistTarget(room, p, a, 0.2 + (p.el === 'terra' ? 0.15 : 0), spd * B.life * 1.3);
+  if (p.el === 'terra') {
+    // a pedra é arrancada do chão perto do alvo e sobe com tudo nele
+    let tx, ty, tz;
+    if (ht) { tx = ht.st.x + ht.st.vx * 0.3; ty = ht.st.y + 1; tz = ht.st.z + ht.st.vz * 0.3; }
+    else { const L = Math.min(28, Math.hypot(a.t[0] - a.o[0], a.t[1] - a.o[1], a.t[2] - a.o[2])); tx = a.o[0] + a.d[0] * L; ty = a.o[1] + a.d[1] * L; tz = a.o[2] + a.d[2] * L; }
+    // sai do chão um pouco antes do alvo, do lado de quem lançou
+    let hx = s0x(p) - tx, hz = s0z(p) - tz; const hl = Math.hypot(hx, hz) || 1; hx /= hl; hz /= hl;
+    const ox = tx + hx * Math.min(3, hl * 0.3), oz = tz + hz * Math.min(3, hl * 0.3), oy = groundY(ox, oz) + 0.3;
+    if (ty - oy < 30) {
+      let dx = tx - ox, dy = ty - oy, dz = tz - oz; const L = Math.hypot(dx, dy, dz) || 1; dx /= L; dy /= L; dz /= L;
+      const v = 30 * (1 + k * 0.2);
+      ev(room, ['rock', r2(ox), r2(oy), r2(oz), r2(k)]);
+      room.projs.push({ home: ht ? ht.id : null, homeK: 4 + k * 3, id: ++room.projSeq, t: 'terra', el: 'terra', owner: p.id, x: ox, y: oy, z: oz, vx: dx * v, vy: dy * v, vz: dz * v,
+        r: B.r * (1 + k * 0.9), dmg: B.dmg * (1 + k * 1.3), die: room.time + 1.6, grav: 0, pierce: false, knock: (B.knock || 0) * (1 + k * 0.8) + (full ? 4 : 0), splash: 1.2 + k, k, full, hit: new Set() });
+      return true;
+    }
+  }
+  room.projs.push({ homeK: 3.2 + k * 3, home: ht ? ht.id : null,
     id: ++room.projSeq, t: p.el, el: p.el, owner: p.id, x: a.o[0], y: a.o[1], z: a.o[2],
     vx: a.d[0] * spd, vy: a.d[1] * spd + (B.grav ? 1.5 : 0), vz: a.d[2] * spd,
     r: B.r * (1 + k * 0.9), dmg: B.dmg * (1 + k * 1.3), die: room.time + B.life * (1 + k * 0.2), grav: (B.grav || 0) * (1 - k * 0.4), pierce: !!B.pierce,
@@ -371,8 +389,8 @@ function castSpecial(room, p) {
   const s = p.st;
   if (p.el === 'fogo') {
     const a = aimFor(p);
-    const mt = assistTarget(room, p, a, 0.28, 40);
-    if (mt) a.t = [mt.st.x + mt.st.vx * 0.6, mt.st.y + 1 + mt.st.vy * 0.3, mt.st.z + mt.st.vz * 0.6];
+    const mt = assistTarget(room, p, a, 0.4, 42);
+    if (mt) a.t = [mt.st.x + mt.st.vx * 0.5, mt.st.y + 1 + mt.st.vy * 0.3, mt.st.z + mt.st.vz * 0.5];
     let tx = a.t[0], tz = a.t[2];
     const dx = tx - s.x, dz = tz - s.z, d = Math.hypot(dx, dz);
     if (d > 36) { tx = s.x + dx / d * 36; tz = s.z + dz / d * 36; }
@@ -380,8 +398,8 @@ function castSpecial(room, p) {
     if (d > 36) ty = s.y + (a.t[1] - s.y) * 36 / d;
     const gy = groundY(tx, tz);
     if (ty - gy < 3) ty = gy;
-    room.pend.push({ k: 'meteor', x: tx, y: ty, z: tz, at: room.time + 0.9, owner: p.id });
-    ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.9]);
+    room.pend.push({ k: 'meteor', x: tx, y: ty, z: tz, at: room.time + 0.7, owner: p.id });
+    ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.7]);
   } else if (p.el === 'gelo') {
     for (const q of room.players.values()) {
       if (!q.alive || sameTeam(room, p, q)) continue;
@@ -416,14 +434,14 @@ function castSpecial(room, p) {
     }
   } else if (p.el === 'terra') {
     const a = aimFor(p);
-    const et = assistTarget(room, p, a, 0.28, 36);
-    if (et) a.t = [et.st.x + et.st.vx * 0.4, et.st.y, et.st.z + et.st.vz * 0.4];
+    const et = assistTarget(room, p, a, 0.4, 38);
+    if (et) a.t = [et.st.x + et.st.vx * 0.3, et.st.y, et.st.z + et.st.vz * 0.3];
     let tx = a.t[0], tz = a.t[2];
     const dx = tx - s.x, dz = tz - s.z, d = Math.hypot(dx, dz);
     if (d > 32) { tx = s.x + dx / d * 32; tz = s.z + dz / d * 32; }
     const ty = groundY(tx, tz);
-    room.pend.push({ k: 'erupt', x: tx, y: ty, z: tz, at: room.time + 0.45, owner: p.id });
-    ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.45, 1]);
+    room.pend.push({ k: 'erupt', x: tx, y: ty, z: tz, at: room.time + 0.35, owner: p.id });
+    ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.35, 1]);
   } else if (p.el === 'vento') {
     const a = aimFor(p);
     let dx = a.d[0], dz = a.d[2];
@@ -540,7 +558,7 @@ function projLogic(room) {
             const c = chest(q), dx = c[0] - pr.x, dy = c[1] - pr.y, dz = c[2] - pr.z, L = Math.hypot(dx, dy, dz) || 1;
             const sp = Math.hypot(pr.vx, pr.vy, pr.vz) || 1;
             if ((dx * pr.vx + dy * pr.vy + dz * pr.vz) / (L * sp) > 0.55) {
-              const kk = Math.min(1, 3.2 * dt);
+              const kk = Math.min(1, (pr.homeK || 3.2) * dt);
               pr.vx += (dx / L * sp - pr.vx) * kk; pr.vy += (dy / L * sp - pr.vy) * kk; pr.vz += (dz / L * sp - pr.vz) * kk;
               const n = Math.hypot(pr.vx, pr.vy, pr.vz) || 1; pr.vx *= sp / n; pr.vy *= sp / n; pr.vz *= sp / n;
             } else pr.home = null;
@@ -584,7 +602,7 @@ function projLogic(room) {
       for (const q of room.players.values()) {
         if (!q.alive || q.id === m.owner || (owner && sameTeam(room, owner, q))) continue;
         const dx = q.st.x - m.x, dz = q.st.z - m.z, d = Math.hypot(dx, dz);
-        if (d < 4.8 && q.st.y - m.y < 14 && q.st.y - m.y > -1) hitPlayer(room, q, owner, 28, 'terra', { knock: [d > 0.1 ? dx : 1, d > 0.1 ? dz : 0, 6, 13], stun: 0.5 });
+        if (d < 5.8 && q.st.y - m.y < 15 && q.st.y - m.y > -1.5) hitPlayer(room, q, owner, 28, 'terra', { knock: [d > 0.1 ? dx : 1, d > 0.1 ? dz : 0, 6, 13], stun: 0.5 });
       }
       ev(room, ['boom', 'erupt', r2(m.x), r2(m.y), r2(m.z)]);
       continue;
@@ -592,7 +610,7 @@ function projLogic(room) {
     for (const q of room.players.values()) {
       if (!q.alive || q.id === m.owner || (owner && sameTeam(room, owner, q))) continue;
       const dx = q.st.x - m.x, dz = q.st.z - m.z, d = Math.hypot(dx, q.st.y + 0.9 - m.y, dz);
-      if (d < 4.6) hitPlayer(room, q, owner, Math.round(44 * (1 - d / 4.2 * 0.5)), 'fogo', { knock: [Math.hypot(dx, dz) > 0.1 ? dx : 1, dz, 6, 7.5] });
+      if (d < 5.6) hitPlayer(room, q, owner, Math.round(44 * (1 - d / 4.2 * 0.5)), 'fogo', { knock: [Math.hypot(dx, dz) > 0.1 ? dx : 1, dz, 6, 7.5] });
     }
     ev(room, ['boom', 'meteor', r2(m.x), r2(m.y), r2(m.z)]);
   }
@@ -602,12 +620,12 @@ function runeLogic(room) {
     const R = RUNES[i];
     if (r.at > room.time) return;
     for (const p of room.players.values()) {
-      if (!p.alive || Math.hypot(p.st.x - R.x, p.st.z - R.z) > 1.6 || Math.abs(p.st.y - 0.4 - R.y) > 1.8) continue;
-      if (R.t === 'vida') { if (p.hp >= p.maxhp) continue; p.hp = Math.min(p.maxhp, p.hp + 70); p.burnUntil = 0; }
+      if (!p.alive || Math.hypot(p.st.x - R.x, p.st.z - R.z) > 2.3 || Math.abs(p.st.y - 0.4 - R.y) > 2.3) continue;
+      if (R.t === 'vida') { if (p.hp >= p.maxhp) continue; p.hp = Math.min(p.maxhp, p.hp + (R.torre ? 50 : 80)); p.burnUntil = 0; }
       else if (R.t === 'mana') { if (p.mana >= MANA_MAX && room.time >= p.specAt) continue; p.mana = MANA_MAX; p.specAt = Math.min(p.specAt, room.time); }
       else if (R.t === 'voo') { if (p.fastUntil > room.time + 6) continue; p.fastUntil = room.time + 8; }
       else p.powerUntil = room.time + 10;
-      r.at = room.time + RUNE_RESPAWN;
+      r.at = room.time + (R.t === 'vida' ? (R.torre ? 10 : 14) : RUNE_RESPAWN);
       ev(room, ['rune', i, p.id]);
       break;
     }
@@ -784,8 +802,6 @@ function tick(room) {
     if (room.phase !== 'live') continue;
     if (p.alive) {
       p.mana = Math.min(MANA_MAX, p.mana + MANA_REGEN * DT);
-      // cura sozinho depois de 4 s sem levar dano
-      if (t - (p.hurtT || -99) > 4 && p.hp < p.maxhp) p.hp = Math.min(p.maxhp, p.hp + 12 * DT);
       if (t < p.burnUntil && t >= p.burnNext) { p.burnNext = t + 0.5; hitPlayer(room, p, room.players.get(p.burnBy) || null, 4, 'fogo', { dot: true }); }
     } else if (p.connected && p.respawnAt && t >= p.respawnAt) { p.respawnAt = 0; spawnPlayer(room, p); pushState(room); }
   }

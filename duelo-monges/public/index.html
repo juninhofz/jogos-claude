@@ -1188,7 +1188,6 @@ function onEvent(e) {
       m.castT = 0.28;
       const [vol, pan] = spatial(m.g.position.x, m.g.position.z);
       if (kind === 0 || m.el !== 'raio') sndCast(m.el, vol * (kind ? 1.3 : 0.8 + (e[3] || 0) * 0.6), pan);
-      if (kind === 0 && m.el === 'terra') { const q = m.g.position; rockFromGround(q.x - Math.sin(m.g.rotation.y) * 0.35, q.y + 1.85, q.z - Math.cos(m.g.rotation.y) * 0.35, (e[3] || 0) > 0.5); }
       break;
     }
     case 'zap': {
@@ -1207,7 +1206,7 @@ function onEvent(e) {
     }
     case 'px': {
       const [, ti, x, y, z, owner] = e, type = DM.PROJ_IDS[ti];
-      if (owner === meId && type !== 'tornado') {
+      if (owner === meId && type !== 'tornado' && type !== 'terra') {
         if (type === 'vento') { burst(x, y, z, 5, { c: 0xffffff, s: 0.4, s1: 0.05, life: 0.25, sp: 4, add: 1, op: 0.7 }); break; }
         let best = -1, bd = 4;
         localProj.forEach((p, i) => { if (p.type !== type) return; const d = Math.hypot(p.g.position.x - x, p.g.position.y - y, p.g.position.z - z); if (d < bd) { bd = d; best = i; } });
@@ -1321,7 +1320,14 @@ function onEvent(e) {
       const [vol, pan] = spatial(R.x, R.z);
       [880, 1100, 1320].forEach((f, i) => tone(f, 0.18, 0.3 * vol, 'triangle', pan, undefined, i * 0.07));
       if (runeObjs[idx]) burst(R.x, R.y + 1.1, R.z, 16, { c: runeObjs[idx].col, s: 0.5, s1: 0.05, life: 0.6, sp: 4, add: 1 });
-      if (pid === meId) toast(R.t === 'vida' ? 'Vida cheia de novo!' : R.t === 'mana' ? 'Mana cheia: pode usar o especial!' : R.t === 'voo' ? 'Rapidez: voa bem mais rápido por 8 s' : 'Poder! Suas magias batem mais forte por 10 s', 2200);
+      const pm = monkOf(pid);
+      if (pm) {
+        const q = pm.g.position, col = runeObjs[idx] ? runeObjs[idx].col : 0x4ee07f;
+        ringFx(q.x, q.y, q.z, col, 2.2, 0.5); sphereFx(q.x, q.y + 1, q.z, col, 1.8, 0.4, 0.4);
+        for (let i = 0; i < 18; i++) spawnP(q.x + (Math.random() - 0.5) * 1.6, q.y + Math.random() * 0.6, q.z + (Math.random() - 0.5) * 1.6, { c: col, s: 0.45, s1: 0.05, life: 0.9, vy: 3 + Math.random() * 3, add: 1 });
+        if (pid === meId && R.t === 'vida') { vignT = 0; $('#vign').style.opacity = 0; }
+      }
+      if (pid === meId) toast(R.t === 'vida' ? (R.torre ? 'Vida +50' : 'Vida +80') : R.t === 'mana' ? 'Mana cheia: pode usar o especial!' : R.t === 'voo' ? 'Rapidez: voa bem mais rápido por 8 s' : 'Poder! Suas magias batem mais forte por 10 s', 2200);
       break;
     }
     case 'fly': {
@@ -1343,6 +1349,15 @@ function onEvent(e) {
       if (id === meId) break;
       const m = avatars.get(id); if (!m) break;
       const [vol, pan] = spatial(m.g.position.x, m.g.position.z); noise(0.18, 'bandpass', 900, 1, 0.4 * vol, pan, 0.01, 2200);
+      break;
+    }
+    case 'rock': {
+      const [, x, y, z, k] = e;
+      ringFx(x, y - 0.25, z, 0x8a6a45, 1.6 + k, 0.4);
+      burst(x, y, z, 12, { c: 0xa58a66, s: 0.8, s1: 1.8, life: 0.7, sp: 3, puff: 1, op: 0.7, up: 2 });
+      burst(x, y, z, 8, { c: 0x6b4a34, s: 0.28, s1: 0.2, life: 0.6, sp: 4, up: 7, g: 14 });
+      for (let i = 0; i < 4; i++) spikeFx(x + (Math.random() - 0.5) * 2, y - 0.2, z + (Math.random() - 0.5) * 2);
+      const [vol, pan] = spatial(x, z); noise(0.3, 'lowpass', 260, 0.6, 0.9 * vol, pan, 0.005); tone(90, 0.2, 0.4 * vol, 'sine', pan, 50);
       break;
     }
     case 'blink': {
@@ -1487,28 +1502,24 @@ $('#endQuitBtn').onclick = leave;
 // ---------- toque ----------
 const touch = { stickId: null, sx: 0, sy: 0, jx: 0, jy: 0, look: new Map(), atk: false, spec: false, dash: false, up: false, down: false, def: false, dx: 0, dy: 0 };
 const TSENS = () => 0.0058 * sens;
-function bindBtn(id, down, up) {
-  const el = $(id);
-  el.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); audioInit(); goFull(); try { el.setPointerCapture(e.pointerId); } catch {} el.classList.add('on'); down(e); });
-  const end = (e) => { el.classList.remove('on'); if (up) up(e); };
-  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end); el.addEventListener('lostpointercapture', end);
-}
-bindBtn('#bAtk', (e) => { touch.atk = true; touch.look.set(e.pointerId, [e.clientX, e.clientY]); }, (e) => { touch.atk = false; touch.look.delete(e.pointerId); });
-$('#bAtk').addEventListener('pointermove', (e) => lookMove(e));
-bindBtn('#bSpec', (e) => { touch.spec = true; touch.look.set(e.pointerId, [e.clientX, e.clientY]); }, (e) => { touch.spec = false; touch.look.delete(e.pointerId); });
-$('#bSpec').addEventListener('pointermove', (e) => lookMove(e));
+// Controles de toque feitos com os eventos de TOQUE do celular (mais confiáveis que os de ponteiro).
+// Cada dedo tem um número; o jogo guarda o que cada dedo está fazendo e, a cada toque,
+// confere se esses dedos ainda estão na tela. Dedo que sumiu = solta o que ele segurava.
+const BTN = new Map(); // id do elemento -> { down, up, look }
+const fingerJob = new Map(); // número do dedo -> { kind: 'stick' | 'look' | 'btn', el }
+function bindBtn(id, down, up, look) { BTN.set(id.slice(1), { down, up, look }); }
+bindBtn('#bAtk', () => { touch.atk = true; }, () => { touch.atk = false; }, true);
+bindBtn('#bSpec', () => { touch.spec = true; }, () => { touch.spec = false; }, true);
 bindBtn('#bDash', () => { touch.dash = true; }, () => { touch.dash = false; });
 bindBtn('#bDef', () => { touch.def = true; }, () => { touch.def = false; });
 bindBtn('#bUp', () => { touch.up = true; }, () => { touch.up = false; });
 bindBtn('#bDown', () => { touch.down = true; }, () => { touch.down = false; });
 bindBtn('#bMenu', () => { $('#pause').classList.remove('hidden'); $('#pauseTitle').textContent = 'Menu'; });
 bindBtn('#bScore', () => openBoard($('#board').classList.contains('hidden')));
-// mira no celular: junta o movimento do dedo e aplica suave a cada quadro (sem tranco);
-// fica um pouco mais lenta quando a mira passa em cima de um inimigo (ajuda a acertar)
-function lookMove(e) {
-  const l = touch.look.get(e.pointerId); if (!l) return;
-  touch.dx += e.clientX - l[0]; touch.dy += e.clientY - l[1];
-  l[0] = e.clientX; l[1] = e.clientY;
+function lookMove(id, x, y) {
+  const l = touch.look.get(id); if (!l) return;
+  touch.dx += x - l[0]; touch.dy += y - l[1];
+  l[0] = x; l[1] = y;
 }
 let aimFoe = false, lookActiveT = 0, assistLast = null;
 // mira assistida (estilo dos jogos de tiro no celular): perto de um inimigo a mira é puxada
@@ -1562,45 +1573,60 @@ function applyTouchLook(dt) {
   yaw -= mx * k; pitch = clamp(pitch - my * k * 0.85, -1.2, 1.05);
 }
 const tz = $('#touch');
-tz.addEventListener('pointerdown', (e) => {
-  audioInit(); goFull();
-  // lado esquerdo sempre assume o joystick (mesmo se o dedo anterior "sumiu" sem avisar)
-  if (e.clientX < innerWidth * 0.42 && (touch.stickId === null || !touchAlive(touch.stickId))) {
-    touch.stickId = e.pointerId; touch.sx = e.clientX; touch.sy = e.clientY; touch.jx = touch.jy = 0;
-    const st = $('#stick'); st.style.left = e.clientX + 'px'; st.style.top = e.clientY + 'px'; st.classList.remove('hidden'); st.firstChild.style.transform = '';
-  } else touch.look.set(e.pointerId, [e.clientX, e.clientY]);
-  try { tz.setPointerCapture(e.pointerId); } catch {}
-});
-tz.addEventListener('pointermove', (e) => {
-  if (e.pointerId === touch.stickId) {
-    let dx = e.clientX - touch.sx, dy = e.clientY - touch.sy; const d = Math.hypot(dx, dy), R = 46;
-    if (d > R) { dx *= R / d; dy *= R / d; }
-    touch.jx = dx / R; touch.jy = dy / R;
-    $('#stick').firstChild.style.transform = `translate(${dx}px,${dy}px)`;
-  } else lookMove(e);
-});
-const tEnd = (e) => { if (e.pointerId === touch.stickId) { touch.stickId = null; touch.jx = touch.jy = 0; $('#stick').classList.add('hidden'); } touch.look.delete(e.pointerId); };
-addEventListener('blur', () => { touch.atk = touch.spec = touch.dash = touch.up = touch.down = touch.def = false; });
-tz.addEventListener('pointerup', tEnd); tz.addEventListener('pointercancel', tEnd); tz.addEventListener('lostpointercapture', tEnd);
-// trava de segurança: o celular às vezes não avisa que o dedo saiu (tela cheia, gesto do sistema).
-// Quando não sobra nenhum dedo na tela, solta tudo: joystick, mira e botões.
-const fingers = new Map();
-document.addEventListener('pointerdown', (e) => { if (e.pointerType !== 'mouse') fingers.set(e.pointerId, performance.now()); }, true);
-document.addEventListener('pointermove', (e) => { if (fingers.has(e.pointerId)) fingers.set(e.pointerId, performance.now()); }, true);
-const fingerUp = (e) => fingers.delete(e.pointerId);
-document.addEventListener('pointerup', fingerUp, true); document.addEventListener('pointercancel', fingerUp, true);
-function touchAlive(id) { return fingers.has(id); }
-function releaseAllTouch() {
-  touch.stickId = null; touch.jx = touch.jy = 0; touch.look.clear(); touch.dx = touch.dy = 0;
-  touch.atk = touch.spec = touch.dash = touch.up = touch.down = touch.def = false;
-  $('#stick').classList.add('hidden');
-  document.querySelectorAll('.tb.on').forEach((b) => b.classList.remove('on'));
-  fingers.clear();
+function endFinger(id) {
+  const job = fingerJob.get(id); if (!job) return;
+  fingerJob.delete(id);
+  if (job.kind === 'stick') { touch.stickId = null; touch.jx = touch.jy = 0; $('#stick').classList.add('hidden'); }
+  if (job.kind === 'btn') { job.el.classList.remove('on'); const b = BTN.get(job.el.id); if (b && b.up) b.up(); }
+  touch.look.delete(id);
 }
-const touchCheck = (e) => { if (!e.touches || e.touches.length === 0) releaseAllTouch(); };
-document.addEventListener('touchend', touchCheck, true); document.addEventListener('touchcancel', touchCheck, true);
+function releaseAllTouch() { for (const id of [...fingerJob.keys()]) endFinger(id); touch.look.clear(); touch.dx = touch.dy = 0; }
+// confere a cada evento: se um dedo guardado não está mais na tela, solta ele
+function syncFingers(list) {
+  const alive = new Set(); for (let k = 0; k < list.length; k++) alive.add(list[k].identifier);
+  for (const id of [...fingerJob.keys()]) if (!alive.has(id)) endFinger(id);
+}
+tz.addEventListener('touchstart', (e) => {
+  e.preventDefault(); audioInit(); goFull();
+  syncFingers(e.touches);
+  for (const t of e.changedTouches) {
+    const el = t.target && t.target.closest ? t.target.closest('.tb, .tt') : null;
+    if (el && BTN.has(el.id)) {
+      const b = BTN.get(el.id);
+      fingerJob.set(t.identifier, { kind: 'btn', el }); el.classList.add('on'); b.down();
+      if (b.look) touch.look.set(t.identifier, [t.clientX, t.clientY]);
+    } else if (t.clientX < innerWidth * 0.42 && touch.stickId === null) {
+      touch.stickId = t.identifier; touch.sx = t.clientX; touch.sy = t.clientY; touch.jx = touch.jy = 0;
+      fingerJob.set(t.identifier, { kind: 'stick' });
+      const st = $('#stick'); st.style.left = t.clientX + 'px'; st.style.top = t.clientY + 'px'; st.classList.remove('hidden'); st.firstChild.style.transform = '';
+    } else {
+      fingerJob.set(t.identifier, { kind: 'look' }); touch.look.set(t.identifier, [t.clientX, t.clientY]);
+    }
+  }
+}, { passive: false });
+tz.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    if (t.identifier === touch.stickId) {
+      let dx = t.clientX - touch.sx, dy = t.clientY - touch.sy; const d = Math.hypot(dx, dy), R = 46;
+      // joystick que segue o dedo: se passar muito do limite, o centro vem junto
+      if (d > R * 1.6) { touch.sx += dx / d * (d - R * 1.6); touch.sy += dy / d * (d - R * 1.6); const st = $('#stick'); st.style.left = touch.sx + 'px'; st.style.top = touch.sy + 'px'; dx = t.clientX - touch.sx; dy = t.clientY - touch.sy; }
+      const d2 = Math.hypot(dx, dy); if (d2 > R) { dx *= R / d2; dy *= R / d2; }
+      touch.jx = dx / R; touch.jy = dy / R;
+      $('#stick').firstChild.style.transform = `translate(${dx}px,${dy}px)`;
+    } else lookMove(t.identifier, t.clientX, t.clientY);
+  }
+  syncFingers(e.touches);
+}, { passive: false });
+const tEnd = (e) => { for (const t of e.changedTouches) endFinger(t.identifier); syncFingers(e.touches); };
+tz.addEventListener('touchend', tEnd); tz.addEventListener('touchcancel', tEnd);
+// segurança extra: qualquer toque em qualquer lugar da página também confere os dedos
+document.addEventListener('touchend', (e) => syncFingers(e.touches), true);
+document.addEventListener('touchcancel', (e) => syncFingers(e.touches), true);
+addEventListener('blur', releaseAllTouch);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllTouch(); });
-document.addEventListener('fullscreenchange', () => setTimeout(() => { if (!fingers.size) releaseAllTouch(); }, 50));
+// se nenhum dedo se mexer por um tempo e o celular não mandar nada, o joystick volta ao centro
+setInterval(() => { if (MOBILE && touch.stickId !== null && navigator.maxTouchPoints && !fingerJob.size) releaseAllTouch(); }, 500);
 
 function readInput() {
   let f = 0, s = 0, fl = 0;
@@ -1619,8 +1645,28 @@ function readInput() {
 
 // ---------- passo fixo (previsão local) ----------
 let myChg = 0, fireQ = -1, defPrev = false, myDefPressT = 0;
+// na hora de soltar a magia, se tiver inimigo perto da mira, ela gruda nele
+function snapAim(cone) {
+  if (!aimAssist || !meAlive) return;
+  let best = null, bc = cone, by = 0, bp = 0;
+  for (const [id, m] of avatars) {
+    if (!m.g.visible || m.deadT >= 0 || isAlly(id)) continue;
+    const q = m.g.position, dx = q.x + m.vx * 0.12 - camPos.x, dy = q.y + 1 - camPos.y, dz = q.z + m.vz * 0.12 - camPos.z, h = Math.hypot(dx, dz), d = Math.hypot(h, dy);
+    if (d > 55 || d < 1.5) continue;
+    const wy = Math.atan2(-dx, -dz), wp = Math.atan2(dy, h);
+    let ey = wy - yaw; while (ey > Math.PI) ey -= 2 * Math.PI; while (ey < -Math.PI) ey += 2 * Math.PI;
+    const err = Math.hypot(ey * Math.cos(pitch), wp - pitch);
+    if (err >= bc || DM.rayWorld(camPos.x, camPos.y, camPos.z, dx / d, dy / d, dz / d, d) < d - 0.6) continue;
+    bc = err; best = m; by = yaw + ey; bp = wp;
+  }
+  if (best) { yaw = by; pitch = clamp(bp, -1.2, 1.05); }
+}
 function doStep(batch) {
   const inp = readInput();
+  if (meAlive && me && phase === 'live') {
+    const releasing = myChg > 0 && !(inp.fl & 8), specGo = (inp.fl & 16) && !specPrev, defGo = (inp.fl & 4) && !defPrev && myElId() === 'fogo';
+    if (releasing || specGo || defGo) snapAim(MOBILE ? 0.32 : 0.2);
+  }
   seq++; stepTime += DT;
   const ry = Math.round(yaw * 10000) / 10000, rp = Math.round(pitch * 10000) / 10000;
   const rf = Math.round(inp.f * 1000) / 1000, rs = Math.round(inp.s * 1000) / 1000;
@@ -1660,7 +1706,7 @@ function localCast(st, k) {
   sndCast(el, 0.9 + k * 0.6, 0);
   if (k >= 1) { tone(220, 0.25, 0.35, 'triangle', 0, 660); shake = Math.min(0.6, shake + 0.25); }
   const a = DM.aim(st, yaw, pitch);
-  if (el === 'terra') rockFromGround(a.o[0], a.o[1], a.o[2], k > 0.5);
+  if (el === 'terra') return true;
   const helpT = (cone, maxD) => {
     let best = null, bc = cone;
     for (const [id, m] of avatars) {
@@ -1741,7 +1787,7 @@ function updateProjs(rt, dt) {
   const amap = new Map((smp.a.pr || []).map((x) => [x[0], x]));
   for (const pb of (smp.b.pr || [])) {
     const id = pb[0], type = DM.PROJ_IDS[pb[1]];
-    if (pb[5] === meId && type !== 'tornado') continue;
+    if (pb[5] === meId && type !== 'tornado' && type !== 'terra') continue;
     seen.add(id);
     const pa = amap.get(id) || pb;
     let g = projVis.get(id);

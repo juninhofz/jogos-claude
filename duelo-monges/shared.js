@@ -64,6 +64,8 @@
     { t: 'voo', x: 27, y: 7.6, z: 0 }, { t: 'voo', x: -27, y: 7.6, z: 0 },
     { t: 'voo', x: 0, y: 7.6, z: 27 }, { t: 'voo', x: 0, y: 7.6, z: -27 }
   ];
+  // esferas de vida brilhando em cima das 8 colunas do pátio
+  for (const [x, z] of [[11.15, 4.65], [-4.65, 11.15], [-11.15, -4.65], [4.65, -11.15], [4.65, 11.15], [-11.15, 4.65], [-4.65, -11.15], [11.15, -4.65]]) RUNES.push({ t: 'vida', x, y: 3.6, z, torre: 1 });
 
   const inArena = (x, z) => x * x + z * z <= ARENA_R * ARENA_R;
   function overlaps(x, y, z, h, b) { return x + R > b[0] && x - R < b[3] && y + h > b[1] && y < b[4] && z + R > b[2] && z - R < b[5]; }
