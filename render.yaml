@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: jogos-claude
+    name: turma-games
     runtime: node
     plan: free
     region: virginia

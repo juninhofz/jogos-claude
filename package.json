@@ -1,10 +1,10 @@
 {
-  "name": "jogos-claude",
+  "name": "turma-games",
   "version": "1.0.0",
   "private": true,
   "description": "Os 5 jogos num servidor so",
   "scripts": {
-    "build": "npm install --omit=dev --prefix rabisco && npm install --omit=dev --prefix tiroteio && npm install --omit=dev --prefix strike-zone && npm install --omit=dev --prefix lobisomem && npm install --omit=dev --prefix duelo-monges",
+    "build": "npm install --omit=dev --prefix rabisco && npm install --omit=dev --prefix strike-zone && npm install --omit=dev --prefix lobisomem && npm install --omit=dev --prefix duelo-monges",
     "start": "node start.js"
   },
   "engines": {

@@ -1,8 +1,0 @@
-{
-  "name": "tiroteio",
-  "version": "1.0.0",
-  "description": "TIROTEIO - jogo de tiro multiplayer em vista de cima (todos contra todos, equipes e duplas)",
-  "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "dependencies": { "ws": "^8.18.0" }
-}

@@ -10,8 +10,8 @@ const path = require('path');
 const net = require('net');
 const { WebSocketServer } = require('ws');
 
-// outros jogos da pasta "Jogos Claude" que aparecem neste mesmo endereço (ex.: /tiro)
-const GAMES = { '/tiro': 3001, '/strike': 3002, '/lobo': 3003, '/monges': 3004 };
+// outros jogos da pasta "Jogos Claude" que aparecem neste mesmo endereço (ex.: /lobo)
+const GAMES = { '/strike': 3002, '/lobo': 3003, '/monges': 3004 };
 function gameFor(url) {
   for (const [prefix, port] of Object.entries(GAMES)) if (url === prefix || url.startsWith(prefix + '/') || url.startsWith(prefix + '?')) return { prefix, port };
   return null;

@@ -50,7 +50,7 @@ const isWolf = (p) => p.role === 'lobo';
 const MON = { lobo: { one: 'lobisomem', many: 'lobisomens' }, vampiro: { one: 'vampiro', many: 'vampiros' } };
 
 function placeName(x, y) {
-  const h = LC.hutAt(x, y); if (h) return (h.id === 'vovo' ? 'na ' : h.id === 'armazem' ? 'no ' : 'na ') + h.name;
+  const h = LC.hutAt(x, y); if (h) return (h.art ? h.art + ' ' : h.id === 'armazem' ? 'no ' : 'na ') + h.name;
   if (Math.hypot(x - FIRE[0], y - FIRE[1]) < 300) return 'na fogueira';
   let best = null, bd = 1e9;
   for (const t of TASKS) { const d = Math.hypot(x - t.x, y - t.y); if (d < bd) { bd = d; best = t.place; } }
@@ -112,7 +112,7 @@ function findPath(sx, sy, tx, ty) {
   const hh = (i) => { const dx = Math.abs(i % GX - ti), dy = Math.abs(((i / GX) | 0) - tj); return Math.max(dx, dy) + 0.414 * Math.min(dx, dy); };
   g[start] = 0; push(hh(start), start);
   let found = false, iter = 0;
-  while (heap.length && iter++ < 20000) {
+  while (heap.length && iter++ < 150000) {
     const [, cur] = pop();
     if (cur === goal) { found = true; break; }
     if (closed[cur]) continue; closed[cur] = 1;
@@ -303,7 +303,7 @@ function startMeeting(room, by, body) {
     stage: 'talk', votes: {}
   };
   room.chat = [];
-  room.phase = 'meeting'; room.phaseEnd = room.time + room.settings.talk;
+  room.phase = 'meeting'; room.phaseEnd = room.time + room.settings.talk; room.botGate = room.time + 2;
   room.bodies = [];
   // robôs planejam o que vão dizer e em quem votar (antes de irem para a fogueira)
   for (const q of room.players.values()) if (q.bot && q.ai) { q.ai.chatPlan = []; q.ai.said = 0; q.ai.told = []; }
@@ -512,7 +512,7 @@ function planBotMeeting(room, b) {
   const talk = Math.max(6, room.settings.talk);
   ai.chatPlan = [{ at: room.time + 2 + Math.random() * Math.max(2, talk - 8), txt: line, depth: 0 }];
   // às vezes o robô também faz uma pergunta para alguém
-  if (Math.random() < 0.45) {
+  if (Math.random() < 0.22) {
     const sus = target !== 'skip' ? room.players.get(target) : null;
     const q = sus && Math.random() < 0.7 ? sus : pick(others);
     let ask;
@@ -543,20 +543,33 @@ function botMeeting(room, b) {
     }
   }
 }
-function botChatTick(room, b) {
-  const ai = b.ai; if (!ai || !ai.chatPlan || !ai.chatPlan.length) return;
-  const m = room.meeting;
-  for (const c of ai.chatPlan) {
-    if (c.sent || room.time < c.at) continue;
-    if (b.alive) { if (room.phase !== 'meeting' || !m || m.stage === 'result') { c.sent = true; continue; } }
-    else if (!['play', 'meeting'].includes(room.phase)) { c.sent = true; continue; }
-    c.sent = true;
-    const ft = fixArt(room, c.txt), base = norm(ft).replace(/[^a-z ]/g, '').trim();
-    if (room.chat.slice(-8).some((x) => norm(x.txt).replace(/[^a-z ]/g, '').trim() === base)) continue; // alguém acabou de dizer isso
-    ai.said = (ai.said || 0) + 1;
-    addChat(room, b, c.txt, c.depth || 0);
+// fila de vez: só um robô fala por vez, com tempo para as pessoas lerem
+function botChatRoom(room) {
+  const m = room.meeting, now = room.time, live = [], ghost = [];
+  for (const b of room.players.values()) {
+    const ai = b.ai; if (!b.bot || !ai || !ai.chatPlan || !ai.chatPlan.length) continue;
+    for (const c of ai.chatPlan) {
+      if (c.sent) continue;
+      const ok = b.alive ? room.phase === 'meeting' && m && m.stage !== 'result' : ['play', 'meeting'].includes(room.phase);
+      if (!ok || now - c.at > (c.force ? 14 : c.reply ? 8 : 12)) { c.sent = true; continue; } // ficou velha: descarta
+      if (now >= c.at) (b.alive ? live : ghost).push([b, c]);
+    }
+    ai.chatPlan = ai.chatPlan.filter((c) => !c.sent);
   }
-  ai.chatPlan = ai.chatPlan.filter((c) => !c.sent);
+  const rank = (c) => (c.force ? 0 : c.reply ? 1 : 2);
+  const send = (list, gateKey) => {
+    if (!list.length || now < (room[gateKey] || 0)) return;
+    list.sort((x, y) => rank(x[1]) - rank(y[1]) || x[1].at - y[1].at);
+    const [b, c] = list[0];
+    c.sent = true; b.ai.chatPlan = b.ai.chatPlan.filter((x) => !x.sent);
+    const ft = fixArt(room, c.txt), base = norm(ft).replace(/[^a-z ]/g, '').trim();
+    if (room.chat.slice(-25).some((x) => norm(x.txt).replace(/[^a-z ]/g, '').trim() === base)) return; // alguém acabou de dizer isso
+    b.ai.said = (b.ai.said || 0) + 1;
+    room[gateKey] = now + 3.2 + Math.min(2.5, c.txt.length * 0.035) + Math.random() * 1.5;
+    addChat(room, b, c.txt, c.depth || 0);
+  };
+  send(live, 'botGate');
+  send(ghost, 'ghostGate');
 }
 // ---------- robôs conversando ----------
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -572,10 +585,10 @@ function sayLater(room, b, txt, depth, quick, force) {
   ai.told = ai.told || [];
   if (ai.told.includes(txt)) return; // não repete a mesma frase
   const ft = fixArt(room, txt);
-  if (room.chat.slice(-8).some((c) => c.txt === ft) || plist(room).some((q) => q.bot && q.ai && q.ai.chatPlan && q.ai.chatPlan.some((c) => !c.sent && fixArt(room, c.txt) === ft))) return; // outro já disse isso
+  if (room.chat.slice(-25).some((c) => c.txt === ft) || plist(room).some((q) => q.bot && q.ai && q.ai.chatPlan && q.ai.chatPlan.some((c) => !c.sent && fixArt(room, c.txt) === ft))) return; // outro já disse isso
   ai.told.push(txt);
   const at = room.time + (quick ? 1.2 : 2) + Math.min(3, txt.length * 0.03) + Math.random() * 2;
-  ai.chatPlan.push({ at, txt: txt.slice(0, 120), depth, reply: 1 });
+  ai.chatPlan.push({ at, txt: txt.slice(0, 120), depth, reply: 1, force: !!force });
 }
 // artigo certo para cada nome (o Tico / a Ana). Aprende pelo que as pessoas escrevem no chat.
 const FEM = new Set(['mel', 'lili', 'isabel', 'raquel', 'ester', 'beatriz', 'ines', 'ruth', 'rute', 'liz', 'lis', 'carmen', 'iris', 'alice', 'sueli', 'sol', 'luz', 'thais', 'tais', 'gabi', 'dani', 'kelly', 'miriam', 'lilian', 'vivian', 'raissa', 'ingrid', 'nicole', 'rachel', 'evelyn', 'jennifer', 'yasmin', 'jasmin', 'karen', 'nathaly', 'sabrina']);
@@ -618,9 +631,9 @@ function botHear(room, from, txt, depth) {
   const named = namedAll.filter((q) => q.alive);
   const deadNamed = namedAll.filter((q) => !q.alive && acc);
   const human = !from.bot;
-  const bots = shuffle(plist(room).filter((b) => b.bot && b.alive && b.ai && b !== from && (b.ai.said || 0) < (human ? 6 : 4)));
+  const bots = shuffle(plist(room).filter((b) => b.bot && b.alive && b.ai && b !== from && (b.ai.said || 0) < (human ? 4 : 2)));
   let extra = 0, opined = 0;
-  const maxExtra = human ? 2 : (depth >= 2 ? 0 : 1);
+  const maxExtra = human ? 2 : (depth >= 1 ? 0 : 1);
   const X = named[0];
   for (const b of bots) {
     const ai = b.ai, wolf = isWolf(b);
@@ -653,7 +666,7 @@ function botHear(room, from, txt, depth) {
       reply = v ? 'Fui eu! Achei o ' + v.name + ' ' + m.where + '.' + (wolf ? '' : sawTxt()) : 'Fui eu que toquei! Queria conversar.' + (ai.voteFor && ai.voteFor !== 'skip' && room.players.get(ai.voteFor) ? ' Acho o ' + room.players.get(ai.voteFor).name + ' estranho.' : '');
     } else if (deadNamed.length && !named.length && opined === 0) {
       reply = 'Mas o ' + deadNamed[0].name + ' já morreu!';
-    } else if (X && (acc || isQ) && extra < maxExtra && (opined === 0 && human ? true : Math.random() < (human ? 0.5 : 0.3))) {
+    } else if (X && (acc || isQ) && extra < maxExtra && (opined === 0 && human ? true : Math.random() < (human ? 0.35 : 0.2))) {
       // alguém citou outra pessoa (robô ou gente): o robô comenta
       const sn = ai.seen[X.id], recent = sn && room.time - sn.t < 45;
       if (!acc) { // só perguntaram por alguém: comenta se viu essa pessoa
@@ -677,7 +690,7 @@ function botHear(room, from, txt, depth) {
       reply = reply.replace(/\{X\}/g, X.name).replace(/\{A\}/g, from.name).replace(/\{W\}/g, where);
       if (artOf(room, X) === 'a') reply = reply.replace(/\bnele\b/g, 'nela').replace(/\bdele\b/g, 'dela').replace(/\bele\b/g, 'ela').replace(/\bsozinho\b/g, 'sozinha');
       opined++;
-    } else if (extra < maxExtra && isQ && !named.length && !askBody && Math.random() < (human ? 0.5 : 0.25)) {
+    } else if (extra < maxExtra && isQ && !named.length && !askBody && Math.random() < (human ? 0.4 : 0.12)) {
       reply = pick(['Eu tava {D}.', 'Tava {D}.', 'Eu fiquei {W}.']).replace('{D}', doing).replace('{W}', where) + sawTxt();
     } else if (extra < maxExtra && skip && Math.random() < 0.3) {
       const T = ai.voteFor && ai.voteFor !== 'skip' ? room.players.get(ai.voteFor) : null;
@@ -794,11 +807,12 @@ function tick(room) {
       pushState(room);
     }
     for (const b of room.players.values()) if (b.bot && b.ai && room.phase === 'play') botThink(room, b);
-    for (const b of room.players.values()) if (b.bot && b.ai && !b.alive) botChatTick(room, b);
+    botChatRoom(room);
   }
   if (ph === 'meeting') {
     const m = room.meeting;
-    for (const b of room.players.values()) if (b.bot && b.ai) { botChatTick(room, b); botMeeting(room, b); }
+    botChatRoom(room);
+    for (const b of room.players.values()) if (b.bot && b.ai) botMeeting(room, b);
     if (room.phase === 'meeting' && room.time >= room.phaseEnd) {
       if (m.stage === 'talk') { m.stage = 'vote'; room.phaseEnd = room.time + room.settings.vote; pushState(room); }
       else if (m.stage === 'vote') endVote(room);
@@ -836,7 +850,7 @@ function handle(ws, m) {
     if (ws.p) return;
     let room, p;
     if (m.t === 'create') {
-      room = { code: rcode(), hostId: null, players: new Map(), phase: 'lobby', settings: { wolves: 1, talk: 40, vote: 30, killCd: 25, tasks: 5, nightOnly: true, reveal: true, monster: 'lobo', special: false, small: 'auto', voiceMode: 'todos' }, tick: 0, time: 0, phaseEnd: 0, bodies: [], chat: [], night: false, cycleEnd: 0 };
+      room = { code: rcode(), hostId: null, players: new Map(), phase: 'lobby', settings: { wolves: 1, talk: 40, vote: 30, killCd: 25, tasks: 7, nightOnly: true, reveal: true, monster: 'lobo', special: false, small: 'auto', voiceMode: 'todos' }, tick: 0, time: 0, phaseEnd: 0, bodies: [], chat: [], night: false, cycleEnd: 0 };
       rooms.set(room.code, room);
       p = addPlayer(room, ws, m.name); room.hostId = p.id;
       p.look = sanitizeLook(m.look, room, p);
@@ -919,7 +933,7 @@ function handle(ws, m) {
       if (m.talk !== undefined) s.talk = clamp(m.talk | 0, 10, 180);
       if (m.vote !== undefined) s.vote = clamp(m.vote | 0, 10, 120);
       if (m.killCd !== undefined) s.killCd = clamp(m.killCd | 0, 10, 60);
-      if (m.tasks !== undefined) s.tasks = clamp(m.tasks | 0, 2, 8);
+      if (m.tasks !== undefined) s.tasks = clamp(m.tasks | 0, 2, 12);
       if (m.nightOnly !== undefined) s.nightOnly = !!m.nightOnly;
       if (m.reveal !== undefined) s.reveal = !!m.reveal;
       if (MON[m.monster]) s.monster = m.monster;
