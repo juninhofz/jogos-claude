@@ -1,0 +1,13 @@
+{
+  "name": "lobisomem-da-ilha",
+  "version": "1.0.0",
+  "description": "LOBISOMEM DA ILHA - descubra quem e o lobisomem",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "three": "^0.158.0",
+    "ws": "^8.18.0"
+  }
+}

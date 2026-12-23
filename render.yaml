@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: jogos-claude
+    runtime: node
+    plan: free
+    region: virginia
+    buildCommand: npm run build
+    startCommand: npm start
+    healthCheckPath: /

@@ -1,0 +1,8 @@
+{
+  "name": "duelo-monges",
+  "version": "1.0.0",
+  "description": "DUELO DOS MONGES - arena 3D de magia com elementos (fogo, gelo, raio, terra, vento)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "ws": "^8.18.0", "three": "0.158.0" }
+}

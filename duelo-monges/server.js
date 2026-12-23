@@ -1,0 +1,778 @@
+'use strict';
+/**
+ * DUELO DOS MONGES — servidor da arena de magia em terceira pessoa.
+ * O servidor decide tudo: movimento (com o mesmo código do navegador), magias,
+ * combos entre elementos, quedas para fora do templo, runas e os robôs.
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+const DM = require('./shared');
+const { DT, BOXES, SPAWNS, RUNES, ELEMENTS, EL_IDS, PROJ_IDS, MANA_MAX, MANA_REGEN } = DM;
+
+const PORT = process.env.PORT || 3004;
+const PUB = path.join(__dirname, 'public');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/manifest+json' };
+const EXTRA = {
+  '/shared.js': path.join(__dirname, 'shared.js'),
+  '/three.min.js': path.join(__dirname, 'node_modules', 'three', 'build', 'three.min.js')
+};
+
+const server = http.createServer((req, res) => {
+  let u;
+  try { u = decodeURIComponent(req.url.split('?')[0]); } catch { res.writeHead(400); return res.end(); }
+  if (u === '/health') { res.writeHead(200); return res.end('ok'); }
+  if (u === '/' || u.startsWith('/sala')) u = '/index.html';
+  const f = EXTRA[u] || path.normalize(path.join(PUB, u));
+  if (!EXTRA[u] && !f.startsWith(PUB)) { res.writeHead(403); return res.end(); }
+  fs.readFile(f, (e, d) => {
+    if (e) { res.writeHead(404); return res.end('404'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': u === '/three.min.js' ? 'max-age=86400' : 'no-cache' });
+    res.end(d);
+  });
+});
+const wss = new WebSocketServer({ server, maxPayload: 32 * 1024 });
+
+// ---------- utilidades ----------
+const rooms = new Map();
+const MAX_PLAYERS = 12;
+const MODES = { ffa: 'Todos contra todos', tdm: 'Sol contra Lua' };
+const DIFFS = {
+  facil: { turn: 3.5, react: 0.7, err: 1.6, lead: 0.3, spec: 0.01, dodge: 0.1, label: 'Fácil' },
+  normal: { turn: 7, react: 0.4, err: 0.8, lead: 0.75, spec: 0.03, dodge: 0.35, label: 'Normal' },
+  dificil: { turn: 12, react: 0.22, err: 0.35, lead: 1, spec: 0.06, dodge: 0.6, label: 'Difícil' }
+};
+const RESPAWN = 3, PROTECT = 1.5, RUNE_RESPAWN = 18;
+const rid = (n) => Array.from({ length: n }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');
+const rcode = () => { const A = 'ABCDEFGHJKMNPQRSTUVWXYZ'; for (;;) { const c = Array.from({ length: 4 }, () => A[Math.floor(Math.random() * A.length)]).join(''); if (!rooms.has(c)) return c; } };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const send = (ws, o) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+const plist = (room) => [...room.players.values()];
+const BOT_NAMES = ['Mestre Bambu', 'Irmão Pedra', 'Monge Faísca', 'Mestra Brisa', 'Monge Caqui', 'Mestre Chá', 'Irmã Névoa', 'Monge Tofu', 'Mestre Grilo', 'Irmão Lótus', 'Monja Ameixa', 'Mestre Gongo'];
+const r2 = (v) => Math.round(v * 100) / 100;
+const r3 = (v) => Math.round(v * 1000) / 1000;
+const angDiff = (a, b) => { let d = a - b; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; };
+const yawTo = (dx, dz) => Math.atan2(-dx, -dz);
+const sameTeam = (room, a, b) => a === b || (room.settings.mode === 'tdm' && a.team === b.team);
+const randEl = () => EL_IDS[Math.floor(Math.random() * EL_IDS.length)];
+
+// ---------- navegação dos robôs (grade de 1 m + A*) ----------
+const NX = 84, NZ = 84, OX = -42, OZ = -42;
+const blocked = new Uint8Array(NX * NZ);
+for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
+  const cx = OX + i + 0.5, cz = OZ + j + 0.5, m = 0.5;
+  if (cx * cx + cz * cz > 39.3 * 39.3) { blocked[j * NX + i] = 1; continue; }
+  for (const b of BOXES) if ((b[6] === 'c' || b[6] === 'm') && cx + m > b[0] && cx - m < b[3] && cz + m > b[2] && cz - m < b[5]) { blocked[j * NX + i] = 1; break; }
+}
+const cellOf = (x, z) => [clamp(Math.floor(x - OX), 0, NX - 1), clamp(Math.floor(z - OZ), 0, NZ - 1)];
+function freeCell(i, j) {
+  if (!blocked[j * NX + i]) return [i, j];
+  for (let r = 1; r < 8; r++) for (let dj = -r; dj <= r; dj++) for (let di = -r; di <= r; di++) {
+    const a = i + di, b = j + dj;
+    if (a >= 0 && b >= 0 && a < NX && b < NZ && !blocked[b * NX + a]) return [a, b];
+  }
+  return [i, j];
+}
+function clearLine(x0, z0, x1, z1) {
+  const d = Math.hypot(x1 - x0, z1 - z0), n = Math.ceil(d / 0.3);
+  for (let k = 1; k <= n; k++) {
+    const t = k / n, x = x0 + (x1 - x0) * t, z = z0 + (z1 - z0) * t;
+    for (const [ox, oz] of [[0.3, 0.3], [-0.3, 0.3], [0.3, -0.3], [-0.3, -0.3]]) {
+      const [i, j] = cellOf(x + ox, z + oz);
+      if (blocked[j * NX + i]) return false;
+    }
+  }
+  return true;
+}
+function findPath(x0, z0, x1, z1) {
+  const [si, sj] = freeCell(...cellOf(x0, z0)), [gi, gj] = freeCell(...cellOf(x1, z1));
+  const S = sj * NX + si, Gl = gj * NX + gi, N = NX * NZ;
+  const g = new Float32Array(N).fill(1e9), from = new Int32Array(N).fill(-1), closed = new Uint8Array(N);
+  const heap = [], fs = [];
+  const push = (n, f) => { heap.push(n); fs.push(f); let c = heap.length - 1; while (c > 0) { const p = (c - 1) >> 1; if (fs[p] <= fs[c]) break; [heap[p], heap[c]] = [heap[c], heap[p]]; [fs[p], fs[c]] = [fs[c], fs[p]]; c = p; } };
+  const pop = () => { const top = heap[0]; const ln = heap.pop(), lf = fs.pop(); if (heap.length) { heap[0] = ln; fs[0] = lf; let c = 0; for (;;) { const l = 2 * c + 1, r = l + 1; let m = c; if (l < heap.length && fs[l] < fs[m]) m = l; if (r < heap.length && fs[r] < fs[m]) m = r; if (m === c) break; [heap[m], heap[c]] = [heap[c], heap[m]]; [fs[m], fs[c]] = [fs[c], fs[m]]; c = m; } } return top; };
+  const hh = (i, j) => Math.hypot(i - gi, j - gj);
+  g[S] = 0; push(S, hh(si, sj));
+  let found = false, guard = 0;
+  while (heap.length && guard++ < 12000) {
+    const n = pop();
+    if (closed[n]) continue;
+    closed[n] = 1;
+    if (n === Gl) { found = true; break; }
+    const i = n % NX, j = (n / NX) | 0;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      if (!di && !dj) continue;
+      const a = i + di, b = j + dj;
+      if (a < 0 || b < 0 || a >= NX || b >= NZ) continue;
+      const m = b * NX + a;
+      if (blocked[m] || closed[m]) continue;
+      if (di && dj && (blocked[j * NX + a] || blocked[b * NX + i])) continue;
+      const ng = g[n] + (di && dj ? 1.4142 : 1);
+      if (ng < g[m]) { g[m] = ng; from[m] = n; push(m, ng + hh(a, b)); }
+    }
+  }
+  if (blocked[cellOf(x1, z1)[1] * NX + cellOf(x1, z1)[0]]) { x1 = OX + gi + 0.5; z1 = OZ + gj + 0.5; }
+  if (!found) return [[x1, z1]];
+  const pts = [];
+  for (let n = Gl; n !== -1 && n !== S; n = from[n]) pts.push([OX + (n % NX) + 0.5, OZ + ((n / NX) | 0) + 0.5]);
+  pts.reverse();
+  pts.push([x1, z1]);
+  const out = [];
+  let cx = x0, cz = z0, k = 0;
+  while (k < pts.length) {
+    let far = k;
+    for (let t = pts.length - 1; t > k; t--) if (clearLine(cx, cz, pts[t][0], pts[t][1])) { far = t; break; }
+    out.push(pts[far]); cx = pts[far][0]; cz = pts[far][1]; k = far + 1;
+  }
+  return out;
+}
+
+// ---------- jogadores ----------
+function newState(x, z) { return { x, y: 0, z, vx: 0, vy: 0, vz: 0, g: 1, dc: 0, dt: 0, kt: 0, fl: 0, fc: 0, lp: 0 }; }
+function addPlayer(room, ws, name, bot, team, el) {
+  const base = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Monge';
+  let nm = base, k = 2;
+  while (plist(room).some((q) => q.name.toLowerCase() === nm.toLowerCase())) nm = `${base} ${k++}`;
+  const p = {
+    id: rid(6), token: rid(16), name: nm, ws, connected: true, bot: !!bot, team: 0, el: ELEMENTS[el] ? el : 'fogo', nextEl: null,
+    st: newState(0, 0), yaw: 0, pitch: 0, hp: 0, maxhp: 100, mana: MANA_MAX, alive: false, nextBasic: 0, specAt: 0, prevSpec: false,
+    q: [], lastSeq: 0, ack: 0, fl: 0, kills: 0, deaths: 0, respawnAt: 0, spawnAt: 0,
+    burnUntil: 0, burnNext: 0, burnBy: null, slowUntil: 0, slowStacks: 0, slowLast: 0, frozenUntil: 0, stunUntil: 0,
+    lastHitBy: null, lastHitAt: -99, powerUntil: 0, botSeq: 0, ai: {}, rm: null
+  };
+  if (team === 0 || team === 1) p.team = team;
+  else { const c = [0, 0]; for (const q of room.players.values()) c[q.team]++; p.team = c[0] <= c[1] ? 0 : 1; }
+  room.players.set(p.id, p);
+  if (room.phase === 'live') p.respawnAt = room.time + 1;
+  return p;
+}
+function ensureHost(room) {
+  const h = room.players.get(room.hostId);
+  if (h && h.connected && !h.bot) return;
+  const n = plist(room).find((q) => q.connected && !q.bot);
+  if (n) room.hostId = n.id;
+}
+function removePlayer(room, p) {
+  room.players.delete(p.id);
+  if (!plist(room).some((q) => !q.bot)) { rooms.delete(room.code); return; }
+  ensureHost(room);
+  pushState(room);
+}
+function spawnPlayer(room, p) {
+  if (p.nextEl && ELEMENTS[p.nextEl]) { p.el = p.nextEl; p.nextEl = null; }
+  if (p.bot && room.settings.botEl === 'mix' && Math.random() < 0.35) p.el = randEl();
+  let sp = SPAWNS[0], best = -1;
+  for (const s of [...SPAWNS].sort(() => Math.random() - 0.5)) {
+    let d = 1e9;
+    for (const q of room.players.values()) if (q !== p && q.alive) d = Math.min(d, Math.hypot(q.st.x - s[0], q.st.z - s[1]) * (sameTeam(room, p, q) ? 2.5 : 1));
+    if (room.settings.mode === 'tdm') d += (p.team === 0 ? s[0] : -s[0]) * 0.6;
+    if (d > best) { best = d; sp = s; }
+  }
+  const E = ELEMENTS[p.el];
+  p.st = newState(sp[0] + (Math.random() - 0.5) * 0.6, sp[1] + (Math.random() - 0.5) * 0.6);
+  p.yaw = yawTo(-sp[0], -sp[1]); p.pitch = -0.08;
+  p.maxhp = E.hp; p.hp = E.hp; p.mana = MANA_MAX; p.alive = true;
+  p.nextBasic = room.time + 0.3; p.specAt = room.time + 1; p.prevSpec = false;
+  p.burnUntil = 0; p.slowUntil = 0; p.slowStacks = 0; p.frozenUntil = 0; p.stunUntil = 0; p.powerUntil = 0;
+  p.lastHitBy = null; p.lastHitAt = -99;
+  p.spawnAt = room.time; p.ai = {};
+  send(p.ws, { t: 'spawn', yaw: p.yaw });
+}
+
+// ---------- estado (lista de jogadores, placar) ----------
+function stateMsg(room, p) {
+  return {
+    t: 'state', code: room.code, hostId: room.hostId, phase: room.phase, me: p.id, settings: room.settings, modes: MODES,
+    diffs: Object.fromEntries(Object.entries(DIFFS).map(([k, v]) => [k, v.label])), scores: room.scores, result: room.result,
+    players: plist(room).map((q) => ({ id: q.id, name: q.name, team: q.team, el: q.el, nextEl: q.id === p.id ? q.nextEl : null, bot: !!q.bot, on: q.connected, k: q.kills, d: q.deaths, alive: q.alive }))
+  };
+}
+function pushState(room) { for (const p of room.players.values()) if (p.connected && !p.bot) send(p.ws, stateMsg(room, p)); }
+const ev = (room, e) => room.events.push(e);
+const msg = (room, text, kind) => ev(room, ['msg', text, kind || '']);
+
+// ---------- partida ----------
+function startMatch(room) {
+  room.scores = [0, 0]; room.result = null;
+  room.phase = 'live'; room.phaseEnd = room.time + room.settings.minutes * 60;
+  room.projs = []; room.pend = [];
+  room.runes = RUNES.map(() => ({ at: 0 }));
+  for (const p of room.players.values()) { p.kills = 0; p.deaths = 0; p.alive = false; p.q = []; p.respawnAt = 0; if (p.connected) spawnPlayer(room, p); }
+  msg(room, room.settings.mode === 'tdm' ? 'Sol contra Lua: que vença o melhor templo!' : 'Todos contra todos: que comece o duelo!', 'big');
+  pushState(room);
+}
+function endMatch(room) {
+  if (room.phase !== 'live') return;
+  room.phase = 'over';
+  if (room.settings.mode === 'tdm') {
+    const s = room.scores;
+    room.result = { mode: 'tdm', win: s[0] === s[1] ? -1 : (s[0] > s[1] ? 0 : 1), scores: [...s] };
+  } else {
+    const ps = plist(room).sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
+    const top = ps[0];
+    room.result = { mode: 'ffa', win: top && (!ps[1] || ps[1].kills < top.kills) ? top.id : '', kills: top ? top.kills : 0 };
+  }
+  for (const p of room.players.values()) p.alive = false;
+  room.projs = []; room.pend = [];
+  pushState(room);
+}
+
+// ---------- mira ----------
+function aimFor(p) {
+  if (p.bot && p.ai.aimT) {
+    const o = DM.tipOf(p.st, p.yaw), T = p.ai.aimT;
+    let dx = T[0] - o[0], dy = T[1] - o[1], dz = T[2] - o[2]; const l = Math.hypot(dx, dy, dz) || 1;
+    return { o, d: [dx / l, dy / l, dz / l], t: T };
+  }
+  return DM.aim(p.st, p.yaw, p.pitch);
+}
+function rayPlayers(room, p, o, d, maxT, fat) {
+  let best = maxT, hit = null;
+  for (const q of room.players.values()) {
+    if (!q.alive || sameTeam(room, p, q)) continue;
+    const s = q.st, f = 0.45 + (fat || 0);
+    const t = DM.rayBox(o[0], o[1], o[2], d[0], d[1], d[2], [s.x - f, s.y - (fat || 0) * 0.5, s.z - f, s.x + f, s.y + 1.8 + (fat || 0) * 0.5, s.z + f], best);
+    if (t >= 0 && t < best) { best = t; hit = q; }
+  }
+  return { q: hit, t: best };
+}
+const chest = (q) => [q.st.x, q.st.y + 1.0, q.st.z];
+
+// ---------- dano, efeitos e combos ----------
+function applyKnock(v, dx, dz, h, up) {
+  const l = Math.hypot(dx, dz) || 1;
+  v.st.vx = dx / l * h; v.st.vz = dz / l * h; v.st.vy = Math.max(v.st.vy, up); v.st.g = 0; v.st.kt = 0.38; v.st.dt = 0;
+}
+function hitPlayer(room, v, a, dmg, el, o) {
+  o = o || {};
+  if (!v.alive || room.phase !== 'live') return;
+  if (room.time - v.spawnAt < PROTECT) { ev(room, ['hit', v.id, a ? a.id : '', 0, 'Protegido', EL_IDS.indexOf(el)]); return; }
+  const t = room.time;
+  const frozen = t < v.frozenUntil, stunned = t < v.stunUntil, burning = t < v.burnUntil;
+  let combo = '';
+  if (!o.dot) {
+    if (el === 'fogo' && frozen) { dmg += 16; v.frozenUntil = 0; combo = 'Derreteu!'; }
+    else if (el === 'raio' && frozen) { dmg *= 2; v.frozenUntil = 0; combo = 'Estilhaçou!'; }
+    else if (el === 'terra' && stunned) { dmg += 15; combo = 'Esmagou!'; }
+    else if (el === 'vento' && burning) { dmg += 8; v.burnUntil = t + 3; combo = 'Labareda!'; }
+    else if (el === 'gelo' && burning && !o.freeze) { dmg += 6; v.burnUntil = 0; combo = 'Vapor!'; }
+    if (a && a.powerUntil > t) dmg *= 1.35;
+  }
+  dmg = Math.max(1, Math.round(dmg));
+  // efeitos de cada elemento
+  if (el === 'fogo' && !o.dot) { v.burnUntil = Math.max(v.burnUntil, t + 2.5); v.burnBy = a ? a.id : null; if (v.burnNext < t) v.burnNext = t + 0.5; }
+  if (el === 'gelo') {
+    if (o.freeze) { v.frozenUntil = t + o.freeze; v.slowStacks = 0; }
+    else {
+      if (t - v.slowLast > 2.2) v.slowStacks = 0;
+      v.slowStacks++; v.slowLast = t; v.slowUntil = t + 1.8;
+      if (v.slowStacks >= 3) { v.frozenUntil = t + 1.3; v.slowStacks = 0; combo = combo || 'Congelou!'; }
+    }
+  }
+  if (o.stun) v.stunUntil = Math.max(v.stunUntil, t + o.stun);
+  if (o.knock) applyKnock(v, o.knock[0], o.knock[1], o.knock[2], o.knock[3]);
+  if (o.lift) {
+    const pr = o.lift;
+    v.st.vx = (pr.x - v.st.x) * 2.2 + pr.vx; v.st.vz = (pr.z - v.st.z) * 2.2 + pr.vz; v.st.vy = 7.5; v.st.g = 0; v.st.kt = 0.5; v.st.dt = 0;
+  }
+  v.hp -= dmg;
+  if (a && a !== v) { v.lastHitBy = a.id; v.lastHitAt = t; }
+  ev(room, ['hit', v.id, a ? a.id : '', dmg, combo, EL_IDS.indexOf(el)]);
+  if (v.bot) { v.ai.hurtAt = t; if (a && a !== v) { v.ai.alertId = a.id; v.ai.alertAt = t; } }
+  if (v.hp <= 0) kill(room, v, a, EL_IDS.indexOf(el));
+}
+function kill(room, v, a, how) {
+  if (!v.alive) return;
+  v.alive = false; v.hp = 0; v.deaths++;
+  v.respawnAt = room.time + RESPAWN;
+  if (a && a !== v) {
+    a.kills++;
+    if (room.settings.mode === 'tdm') room.scores[a.team]++;
+  }
+  ev(room, ['kill', a ? a.id : '', v.id, how]);
+  pushState(room);
+  if (a && a !== v) {
+    if (room.settings.mode === 'tdm' ? room.scores[a.team] >= room.settings.kills : a.kills >= room.settings.kills) endMatch(room);
+  }
+}
+
+// ---------- magias ----------
+function castBasic(room, p) {
+  if (room.time < p.nextBasic) return;
+  const E = ELEMENTS[p.el], B = E.basic;
+  p.nextBasic = Math.max(p.nextBasic, room.time - DT) + B.rate;
+  const a = aimFor(p);
+  ev(room, ['cast', p.id, 0]);
+  if (B.kind === 'zap') {
+    const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], B.range);
+    const hp = rayPlayers(room, p, a.o, a.d, wt, 0.1);
+    const t = hp.q ? hp.t : wt;
+    ev(room, ['zap', p.id, r2(a.o[0]), r2(a.o[1]), r2(a.o[2]), r2(a.o[0] + a.d[0] * t), r2(a.o[1] + a.d[1] * t), r2(a.o[2] + a.d[2] * t), hp.q ? 1 : 0]);
+    if (hp.q) hitPlayer(room, hp.q, p, B.dmg, 'raio');
+    return;
+  }
+  room.projs.push({
+    id: ++room.projSeq, t: p.el, owner: p.id, x: a.o[0], y: a.o[1], z: a.o[2],
+    vx: a.d[0] * B.spd, vy: a.d[1] * B.spd + (B.grav ? 1.5 : 0), vz: a.d[2] * B.spd,
+    r: B.r, dmg: B.dmg, die: room.time + B.life, grav: B.grav || 0, pierce: !!B.pierce, knock: B.knock || 0, splash: B.splash || 0, hit: new Set()
+  });
+}
+function groundY(x, z) {
+  const t = DM.rayWorld(x, 30, z, 0, -1, 0, 60);
+  return t < 60 ? 30 - t : 0;
+}
+function castSpecial(room, p) {
+  const E = ELEMENTS[p.el], SP = E.spec;
+  if (room.time < p.specAt || p.mana < SP.mana) return;
+  p.mana -= SP.mana; p.specAt = room.time + SP.cd;
+  ev(room, ['cast', p.id, 1]);
+  const s = p.st;
+  if (p.el === 'fogo') {
+    const a = aimFor(p);
+    let tx = a.t[0], tz = a.t[2];
+    const dx = tx - s.x, dz = tz - s.z, d = Math.hypot(dx, dz);
+    if (d > 36) { tx = s.x + dx / d * 36; tz = s.z + dz / d * 36; }
+    const ty = groundY(tx, tz);
+    room.pend.push({ k: 'meteor', x: tx, y: ty, z: tz, at: room.time + 0.9, owner: p.id });
+    ev(room, ['warn', r2(tx), r2(ty), r2(tz), 0.9]);
+  } else if (p.el === 'gelo') {
+    for (const q of room.players.values()) {
+      if (!q.alive || sameTeam(room, p, q)) continue;
+      const d = Math.hypot(q.st.x - s.x, q.st.y - s.y, q.st.z - s.z);
+      if (d < 5.5) hitPlayer(room, q, p, 16, 'gelo', { freeze: 1.5 });
+    }
+    ev(room, ['boom', 'nova', r2(s.x), r2(s.y), r2(s.z)]);
+  } else if (p.el === 'raio') {
+    const a = aimFor(p);
+    const wt = DM.rayWorld(a.o[0], a.o[1], a.o[2], a.d[0], a.d[1], a.d[2], 40);
+    const first = rayPlayers(room, p, a.o, a.d, wt, 0.55);
+    const pts = [...a.o];
+    if (first.q) {
+      const hits = [first.q], dmgs = [26, 20, 15];
+      while (hits.length < 3) {
+        const last = hits[hits.length - 1]; let nb = null, nd = 8;
+        for (const q of room.players.values()) {
+          if (!q.alive || sameTeam(room, p, q) || hits.includes(q)) continue;
+          const c0 = chest(last), c1 = chest(q), d = Math.hypot(c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]);
+          if (d < nd && DM.rayWorld(c0[0], c0[1], c0[2], (c1[0] - c0[0]) / d, (c1[1] - c0[1]) / d, (c1[2] - c0[2]) / d, d) >= d - 0.1) { nd = d; nb = q; }
+        }
+        if (!nb) break;
+        hits.push(nb);
+      }
+      for (const q of hits) pts.push(...chest(q).map(r2));
+      ev(room, ['chain', p.id, pts.map(r2)]);
+      hits.forEach((q, i) => hitPlayer(room, q, p, dmgs[i], 'raio', { stun: 0.8 }));
+    } else {
+      pts.push(a.o[0] + a.d[0] * wt, a.o[1] + a.d[1] * wt, a.o[2] + a.d[2] * wt);
+      ev(room, ['chain', p.id, pts.map(r2)]);
+    }
+  } else if (p.el === 'terra') {
+    for (const q of room.players.values()) {
+      if (!q.alive || sameTeam(room, p, q)) continue;
+      const dx = q.st.x - s.x, dz = q.st.z - s.z, d = Math.hypot(dx, dz);
+      if (d < 6.5 && Math.abs(q.st.y - s.y) < 2.6) hitPlayer(room, q, p, 26, 'terra', { knock: [d > 0.1 ? dx : 1, d > 0.1 ? dz : 0, 5, 9] });
+    }
+    ev(room, ['boom', 'tremor', r2(s.x), r2(s.y), r2(s.z)]);
+  } else if (p.el === 'vento') {
+    const a = aimFor(p);
+    let dx = a.d[0], dz = a.d[2]; const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
+    room.projs.push({ id: ++room.projSeq, t: 'tornado', owner: p.id, x: s.x + dx * 1.3, y: s.y, z: s.z + dz * 1.3, vx: dx * 9, vy: 0, vz: dz * 9, r: 1.3, dmg: 7, die: room.time + 2.8, grav: 0, pierce: true, tornado: true, hitAt: new Map(), hit: new Set() });
+  }
+}
+const PR = 0.12;
+function boxAt(x, y, z, r) { for (const b of BOXES) if (x + r > b[0] && x - r < b[3] && y + r > b[1] && y - r < b[4] && z + r > b[2] && z - r < b[5]) return b; return null; }
+function segDist(px, py, pz, q) {
+  const y = clamp(py, q.st.y + 0.35, q.st.y + 1.45);
+  return Math.hypot(px - q.st.x, py - y, pz - q.st.z);
+}
+function explode(room, pr, owner, direct) {
+  ev(room, ['px', PROJ_IDS.indexOf(pr.t), r2(pr.x), r2(pr.y), r2(pr.z), pr.owner]);
+  if (pr.splash) {
+    for (const q of room.players.values()) {
+      if (!q.alive || q === direct || (owner && sameTeam(room, owner, q)) || q.id === pr.owner) continue;
+      if (segDist(pr.x, pr.y, pr.z, q) < pr.splash) hitPlayer(room, q, owner, Math.round(pr.dmg * 0.5), pr.t);
+    }
+  }
+}
+function projLogic(room) {
+  for (let i = room.projs.length - 1; i >= 0; i--) {
+    const pr = room.projs[i];
+    const owner = room.players.get(pr.owner) || null;
+    let dead = room.time >= pr.die;
+    for (let k = 0; k < 2 && !dead; k++) {
+      const dt = DT / 2;
+      if (pr.tornado) {
+        const nx = pr.x + pr.vx * dt, nz = pr.z + pr.vz * dt;
+        if (boxAt(nx, pr.y + 0.8, nz, 0.5)) { pr.vx *= 0.2; pr.vz *= 0.2; } else { pr.x = nx; pr.z = nz; }
+      } else {
+        pr.vy -= pr.grav * dt;
+        pr.x += pr.vx * dt; pr.y += pr.vy * dt; pr.z += pr.vz * dt;
+        if (boxAt(pr.x, pr.y, pr.z, PR) || (pr.y <= 0 && pr.y > -1 && DM.inArena(pr.x, pr.z))) { explode(room, pr, owner, null); dead = true; break; }
+        if (pr.y < -20) { dead = true; break; }
+      }
+      for (const q of room.players.values()) {
+        if (!q.alive || q.id === pr.owner || (owner && sameTeam(room, owner, q))) continue;
+        if (pr.tornado) {
+          if (Math.hypot(q.st.x - pr.x, q.st.z - pr.z) < pr.r + 0.4 && q.st.y - pr.y < 3 && q.st.y - pr.y > -1) {
+            if ((pr.hitAt.get(q.id) || 0) <= room.time) { pr.hitAt.set(q.id, room.time + 0.45); hitPlayer(room, q, owner, pr.dmg, 'vento', { lift: pr }); }
+          }
+          continue;
+        }
+        if (segDist(pr.x, pr.y, pr.z, q) >= pr.r + 0.45) continue;
+        if (pr.pierce) {
+          if (pr.hit.has(q.id)) continue;
+          pr.hit.add(q.id);
+          hitPlayer(room, q, owner, pr.dmg, pr.t, pr.knock ? { knock: [pr.vx, pr.vz, pr.knock, 2.6] } : null);
+          ev(room, ['px', PROJ_IDS.indexOf(pr.t), r2(pr.x), r2(pr.y), r2(pr.z), pr.owner]);
+          continue;
+        }
+        hitPlayer(room, q, owner, pr.dmg, pr.t, pr.knock ? { knock: [pr.vx, pr.vz, pr.knock, 3.5] } : null);
+        explode(room, pr, owner, q); dead = true; break;
+      }
+    }
+    if (dead) room.projs.splice(i, 1);
+  }
+  // meteoros esperando para cair
+  for (let i = room.pend.length - 1; i >= 0; i--) {
+    const m = room.pend[i];
+    if (room.time < m.at) continue;
+    room.pend.splice(i, 1);
+    const owner = room.players.get(m.owner) || null;
+    for (const q of room.players.values()) {
+      if (!q.alive || q.id === m.owner || (owner && sameTeam(room, owner, q))) continue;
+      const dx = q.st.x - m.x, dz = q.st.z - m.z, d = Math.hypot(dx, q.st.y + 0.9 - m.y, dz);
+      if (d < 4.2) hitPlayer(room, q, owner, Math.round(44 * (1 - d / 4.2 * 0.5)), 'fogo', { knock: [Math.hypot(dx, dz) > 0.1 ? dx : 1, dz, 6, 7.5] });
+    }
+    ev(room, ['boom', 'meteor', r2(m.x), r2(m.y), r2(m.z)]);
+  }
+}
+function runeLogic(room) {
+  room.runes.forEach((r, i) => {
+    const R = RUNES[i];
+    if (r.at > room.time) return;
+    for (const p of room.players.values()) {
+      if (!p.alive || Math.hypot(p.st.x - R.x, p.st.z - R.z) > 1.3 || Math.abs(p.st.y - R.y) > 1.3) continue;
+      if (R.t === 'vida') { if (p.hp >= p.maxhp) continue; p.hp = Math.min(p.maxhp, p.hp + 45); p.burnUntil = 0; }
+      else if (R.t === 'mana') { if (p.mana >= MANA_MAX && room.time >= p.specAt) continue; p.mana = MANA_MAX; p.specAt = Math.min(p.specAt, room.time); }
+      else if (R.t === 'voo') { const s = p.st; if ((s.fl <= 0 && s.fc <= 0) || s.fl > DM.FLY_T - 1) continue; if (s.fl > 0) s.fl = DM.FLY_T; else s.fc = 0; }
+      else p.powerUntil = room.time + 10;
+      r.at = room.time + RUNE_RESPAWN;
+      ev(room, ['rune', i, p.id]);
+      break;
+    }
+  });
+}
+
+// ---------- entrada do jogador ----------
+function processInput(room, p, inp) {
+  p.ack = inp.seq;
+  if (Number.isFinite(inp.yaw)) p.yaw = inp.yaw;
+  if (Number.isFinite(inp.pitch)) p.pitch = clamp(inp.pitch, -1.25, 1.1);
+  p.fl = inp.fl | 0;
+  if (!p.alive) return;
+  const live = room.phase === 'live';
+  const t = room.time, ctl = live && t >= p.frozenUntil && t >= p.stunUntil;
+  const mul = !ctl ? 0 : (t < p.slowUntil ? 0.6 : 1);
+  const fl = p.fl;
+  const i = { f: clamp(+inp.f || 0, -1, 1), s: clamp(+inp.s || 0, -1, 1), j: fl & 1, d: fl & 64, v: fl & 32, yaw: p.yaw, pitch: p.pitch };
+  const before = p.st.dc, fly0 = p.st.fl, lp0 = p.st.lp;
+  DM.step(p.st, i, { mul, dcd: ELEMENTS[p.el].dash });
+  if (before <= 0 && p.st.dc > 0) ev(room, ['dash', p.id]);
+  if (fly0 <= 0 && p.st.fl > 0) ev(room, ['fly', p.id, 1]);
+  else if (fly0 > 0 && p.st.fl <= 0) ev(room, ['fly', p.id, 0]);
+  if (!lp0 && p.st.lp) ev(room, ['pad', p.id]);
+  if (p.st.y < -14) {
+    const by = p.lastHitBy && t - p.lastHitAt < 6 ? room.players.get(p.lastHitBy) : null;
+    kill(room, p, by, -1);
+    return;
+  }
+  if (!ctl) { p.prevSpec = !!(fl & 16); return; }
+  if (fl & 8) castBasic(room, p);
+  if ((fl & 16) && !p.prevSpec) castSpecial(room, p);
+  p.prevSpec = !!(fl & 16);
+}
+
+// ---------- robôs ----------
+function visible(room, b, q) {
+  const ex = b.st.x, ey = b.st.y + 1.6, ez = b.st.z;
+  const dx = q.st.x - ex, dy = q.st.y + 1.1 - ey, dz = q.st.z - ez, d = Math.hypot(dx, dy, dz);
+  if (d < 0.01) return true;
+  return DM.rayWorld(ex, ey, ez, dx / d, dy / d, dz / d, d) >= d - 0.1;
+}
+function botThink(room, b) {
+  const ai = b.ai, D = DIFFS[room.settings.diff] || DIFFS.normal;
+  const inp = { seq: ++b.botSeq, f: 0, s: 0, fl: 0, yaw: b.yaw, pitch: b.pitch };
+  if (!b.alive || room.phase !== 'live') { b.q.push(inp); return; }
+  const s = b.st, E = ELEMENTS[b.el], t = room.time;
+  if (room.tick % 3 === 0 || !ai.tid) {
+    let best = null, bs = 1e9;
+    for (const q of room.players.values()) {
+      if (!q.alive || sameTeam(room, b, q)) continue;
+      const d = Math.hypot(q.st.x - s.x, q.st.z - s.z);
+      if (d > 55) continue;
+      const fov = Math.abs(angDiff(yawTo(q.st.x - s.x, q.st.z - s.z), b.yaw)) < 1.4 || d < 7 || (ai.alertId === q.id && t - ai.alertAt < 2.5) || ai.tid === q.id;
+      if (!fov || !visible(room, b, q)) continue;
+      const sc = d + q.hp * 0.05 - (ai.alertId === q.id ? 6 : 0);
+      if (sc < bs) { bs = sc; best = q; }
+    }
+    if (best && best.id !== ai.tid) { ai.tid = best.id; ai.reactUntil = t + D.react * (0.7 + Math.random() * 0.6); ai.err = [(Math.random() - 0.5) * 2, (Math.random() - 0.5), (Math.random() - 0.5) * 2]; }
+    if (!best && ai.tid) { const q = room.players.get(ai.tid); if (q && q.alive) ai.lastSeen = { x: q.st.x, z: q.st.z, t }; ai.tid = null; ai.aimT = null; }
+  }
+  const tgt = ai.tid ? room.players.get(ai.tid) : null;
+  let mx = 0, mz = 0, wantYaw = null, wantPitch = -0.05, fire = false, spec = false, dash = false, jump = false;
+  const cd = Math.hypot(s.x, s.z);
+  if (tgt && tgt.alive) {
+    const dx = tgt.st.x - s.x, dz = tgt.st.z - s.z, dh = Math.hypot(dx, dz) || 0.01, dy = tgt.st.y - s.y;
+    const spd = E.basic.kind === 'zap' ? 1e9 : E.basic.spd, tt = dh / spd;
+    const k = D.lead;
+    let px = tgt.st.x + tgt.st.vx * tt * k, pz = tgt.st.z + tgt.st.vz * tt * k, py = tgt.st.y + 1.0;
+    if (E.basic.grav) py += 0.5 * E.basic.grav * tt * tt;
+    const e = ai.err || [0, 0, 0], es = D.err * (0.4 + dh * 0.04);
+    ai.aimT = [px + e[0] * es, py + e[1] * es, pz + e[2] * es];
+    if (ai.err) for (let j = 0; j < 3; j++) ai.err[j] *= 0.985;
+    wantYaw = yawTo(px - s.x, pz - s.z); wantPitch = Math.atan2(py - (s.y + 1.6), dh);
+    if (t > ai.reactUntil && Math.abs(angDiff(wantYaw, b.yaw)) < 0.3) fire = dh < (E.basic.kind === 'zap' ? E.basic.range : E.basic.spd * E.basic.life * 0.95);
+    if (b.mana >= E.spec.mana && t >= b.specAt && t > ai.reactUntil && Math.random() < D.spec * 3) {
+      if (b.el === 'fogo' && dh < 34) spec = true;
+      else if (b.el === 'gelo' && dh < 4.8) spec = true;
+      else if (b.el === 'raio' && dh < 30 && Math.abs(angDiff(wantYaw, b.yaw)) < 0.12) spec = true;
+      else if (b.el === 'terra' && dh < 5.8 && Math.abs(dy) < 2) spec = true;
+      else if (b.el === 'vento' && dh < 16) spec = true;
+    }
+    const pref = b.el === 'gelo' || b.el === 'terra' ? 5 : 13;
+    if (dh > pref + 4) { mx = dx / dh; mz = dz / dh; }
+    else if (dh < pref - 4) { mx = -dx / dh * 0.8; mz = -dz / dh * 0.8; }
+    if (!ai.strafeAt || t > ai.strafeAt) { ai.strafeDir = Math.random() < 0.5 ? -1 : 1; ai.strafeAt = t + 0.5 + Math.random() * 0.9; }
+    mx += (-dz / dh) * ai.strafeDir * 0.8; mz += (dx / dh) * ai.strafeDir * 0.8;
+    if (ai.hurtAt && t - ai.hurtAt < 0.25 && !ai.dashTried) { ai.dashTried = 1; dash = Math.random() < D.dodge; }
+    if (ai.hurtAt && t - ai.hurtAt > 0.25) ai.dashTried = 0;
+    if (Math.random() < 0.006) jump = true;
+    ai.path = null;
+  } else {
+    let g = null;
+    const life = RUNES.findIndex((r, i) => r.t === 'vida' && room.runes[i].at <= t);
+    if (b.hp < b.maxhp * 0.5 && life >= 0) g = { x: RUNES[life].x, z: RUNES[life].z };
+    else if (ai.lastSeen && t - ai.lastSeen.t < 5) g = { x: ai.lastSeen.x, z: ai.lastSeen.z };
+    else {
+      let best = null, bd = 1e9;
+      for (const q of room.players.values()) if (q.alive && !sameTeam(room, b, q)) { const d = Math.hypot(q.st.x - s.x, q.st.z - s.z); if (d < bd) { bd = d; best = q; } }
+      if (best) g = { x: best.st.x, z: best.st.z };
+      else { if (!ai.roam || t > ai.roamAt) { const a = Math.random() * 6.28, r = Math.random() * 30; ai.roam = { x: Math.cos(a) * r, z: Math.sin(a) * r }; ai.roamAt = t + 6; } g = ai.roam; }
+    }
+    if (!ai.path || !ai.goal || Math.hypot(ai.goal.x - g.x, ai.goal.z - g.z) > 2 || t > (ai.repathAt || 0)) { ai.path = findPath(s.x, s.z, g.x, g.z); ai.goal = g; ai.repathAt = t + 1.5; }
+    if (ai.path && ai.path.length) {
+      let wp = ai.path[0];
+      while (ai.path.length > 1 && Math.hypot(wp[0] - s.x, wp[1] - s.z) < 0.7) { ai.path.shift(); wp = ai.path[0]; }
+      const dx = wp[0] - s.x, dz = wp[1] - s.z, d = Math.hypot(dx, dz) || 1;
+      if (d > 0.4) { mx = dx / d; mz = dz / d; wantYaw = yawTo(dx, dz); }
+    }
+    if (!ai.chkAt || t > ai.chkAt) {
+      if (ai.chkPos && (mx || mz) && Math.hypot(s.x - ai.chkPos[0], s.z - ai.chkPos[1]) < 0.35) { jump = true; ai.path = null; }
+      ai.chkPos = [s.x, s.z]; ai.chkAt = t + 0.8;
+    }
+  }
+  // perto da beirada: volta para o meio e nunca esquiva para fora
+  const EDGE = DM.ARENA_R - 5.5;
+  if (cd > EDGE) { const w = clamp((cd - EDGE) / 2, 0, 1); mx = mx * (1 - w) - s.x / cd * w * 1.5; mz = mz * (1 - w) - s.z / cd * w * 1.5; }
+  if (dash && cd > DM.ARENA_R - 13 && (mx * s.x + mz * s.z) > 0) dash = false;
+  // voo: para se salvar quando cai e para alcançar quem está lá no alto
+  let fly = false;
+  if (s.fl <= 0 && s.fc <= 0) {
+    if (s.y < -0.8 || (!s.g && cd > DM.ARENA_R - 1)) fly = true;
+    else if (tgt && tgt.alive && tgt.st.y - s.y > 3 && Math.random() < 0.02) fly = true;
+  }
+  if (s.fl > 0 && (s.y < 1.5 || cd > DM.ARENA_R - 2)) {
+    // voando fora do templo: volta para o meio subindo
+    mx = -s.x / (cd || 1) * 1.5; mz = -s.z / (cd || 1) * 1.5; wantYaw = yawTo(mx, mz); wantPitch = s.y < 1.5 ? 0.5 : 0.1; fire = false;
+  }
+  if (wantYaw !== null) { const dyw = angDiff(wantYaw, b.yaw), m = D.turn * DT; b.yaw += clamp(dyw, -m, m); }
+  const dp = wantPitch - b.pitch, mp = D.turn * DT * 0.7;
+  b.pitch += clamp(dp, -mp, mp);
+  const ml = Math.hypot(mx, mz);
+  if (ml > 0.01) {
+    mx /= Math.max(1, ml); mz /= Math.max(1, ml);
+    const sy = Math.sin(b.yaw), cy = Math.cos(b.yaw);
+    inp.f = mx * -sy + mz * -cy;
+    inp.s = mx * cy + mz * -sy;
+  }
+  inp.yaw = b.yaw; inp.pitch = b.pitch;
+  inp.fl = (jump ? 1 : 0) | (fire ? 8 : 0) | (spec ? 16 : 0) | (fly ? 32 : 0) | (dash ? 64 : 0);
+  b.q.push(inp);
+}
+
+// ---------- laço principal ----------
+function tick(room) {
+  room.tick++; room.time += DT;
+  if (room.phase === 'lobby') return;
+  const t = room.time;
+  for (const p of room.players.values()) if (p.bot) botThink(room, p);
+  for (const p of room.players.values()) {
+    if (p.q.length > 45) p.q.splice(0, p.q.length - 45);
+    const n = Math.min(p.q.length, p.bot ? 1 : (p.q.length > 6 ? 6 : 2));
+    for (let k = 0; k < n; k++) processInput(room, p, p.q.shift());
+    if (room.phase !== 'live') continue;
+    if (p.alive) {
+      p.mana = Math.min(MANA_MAX, p.mana + MANA_REGEN * DT);
+      if (t < p.burnUntil && t >= p.burnNext) { p.burnNext = t + 0.5; hitPlayer(room, p, room.players.get(p.burnBy) || null, 4, 'fogo', { dot: true }); }
+    } else if (p.connected && p.respawnAt && t >= p.respawnAt) { p.respawnAt = 0; spawnPlayer(room, p); pushState(room); }
+  }
+  if (room.phase === 'live') {
+    projLogic(room);
+    runeLogic(room);
+    if (t >= room.phaseEnd) endMatch(room);
+  }
+  snapshot(room);
+}
+function snapshot(room) {
+  if (room.tick % 3 === 0) return; // 20 atualizações por segundo
+  const t = room.time, ps = [];
+  for (const p of room.players.values()) {
+    if (!p.connected && !p.alive) continue;
+    const s = p.st;
+    const fl = (p.alive ? 1 : 0) | (t < p.burnUntil ? 2 : 0) | (t < p.frozenUntil ? 4 : 0) | (t < p.slowUntil ? 8 : 0) | (t < p.stunUntil ? 16 : 0) | (t - p.spawnAt < PROTECT ? 32 : 0) | (t < p.powerUntil ? 64 : 0) | (s.dt > 0 ? 128 : 0) | (s.fl > 0 ? 256 : 0);
+    ps.push([p.id, r2(s.x), r2(s.y), r2(s.z), r2(p.yaw), r2(p.pitch), fl, EL_IDS.indexOf(p.el), p.team, Math.max(0, Math.round(p.hp)), p.maxhp]);
+  }
+  const common = {
+    t: 's', k: room.tick, ph: room.phase, tl: r2(Math.max(0, room.phaseEnd - t)), sc: room.scores, p: ps, e: room.events,
+    pr: (room.projs || []).map((q) => [q.id, PROJ_IDS.indexOf(q.t), r2(q.x), r2(q.y), r2(q.z), q.owner]),
+    ru: (room.runes || []).map((r) => (r.at <= t ? 1 : 0))
+  };
+  for (const p of room.players.values()) {
+    if (p.bot || !p.connected) continue;
+    const s = p.st;
+    const ctl = t >= p.frozenUntil && t >= p.stunUntil;
+    common.me = {
+      ack: p.ack, st: [r3(s.x), r3(s.y), r3(s.z), r3(s.vx), r3(s.vy), r3(s.vz), s.g, r3(s.dc), r3(s.dt), r3(s.kt), r3(s.fl), r3(s.fc), s.lp],
+      hp: Math.max(0, Math.round(p.hp)), mx: p.maxhp, mn: Math.round(p.mana), al: p.alive ? 1 : 0, el: EL_IDS.indexOf(p.el),
+      nb: r2(Math.max(0, p.nextBasic - t)), sp: r2(Math.max(0, p.specAt - t)), ra: !p.alive && p.respawnAt ? r2(Math.max(0, p.respawnAt - t)) : 0,
+      mu: room.phase !== 'live' || !ctl ? 0 : (t < p.slowUntil ? 0.6 : 1), pw: r2(Math.max(0, p.powerUntil - t))
+    };
+    send(p.ws, common);
+  }
+  room.events = [];
+}
+// laço com relógio preciso (o setInterval do Windows atrasa)
+let lastT = performance.now(), acc = 0;
+setInterval(() => {
+  const now = performance.now();
+  acc += (now - lastT) / 1000; lastT = now;
+  if (acc > 0.25) acc = 0.25;
+  while (acc >= DT) {
+    acc -= DT;
+    for (const room of rooms.values()) { try { tick(room); } catch (e) { console.error('erro no tick:', e); } }
+  }
+}, 4);
+
+// ---------- mensagens ----------
+function handle(ws, m) {
+  if (!m || typeof m !== 'object') return;
+  if (m.t === 'ping') return send(ws, { t: 'pong', c: m.c });
+  if (m.t === 'create' || m.t === 'join') {
+    if (ws.p) return;
+    let room, p;
+    if (m.t === 'create') {
+      room = { code: rcode(), hostId: null, players: new Map(), phase: 'lobby', settings: { mode: 'ffa', diff: 'normal', kills: 15, minutes: 8, botEl: 'mix' }, tick: 0, time: 0, phaseEnd: 0, scores: [0, 0], events: [], result: null, projs: [], pend: [], projSeq: 0, runes: RUNES.map(() => ({ at: 0 })) };
+      rooms.set(room.code, room);
+      p = addPlayer(room, ws, m.name, false, undefined, m.el); room.hostId = p.id;
+    } else {
+      room = rooms.get(String(m.room || '').toUpperCase().trim());
+      if (!room) return send(ws, { t: 'err', msg: 'Sala não encontrada. Confira o código.', gone: true });
+      const old = m.token ? plist(room).find((q) => q.token === m.token && !q.bot) : null;
+      if (old) { p = old; clearTimeout(p.rm); p.ws = ws; p.connected = true; p.q = []; if (room.phase === 'live' && !p.alive) p.respawnAt = room.time + 1; }
+      else {
+        if (room.players.size >= MAX_PLAYERS) return send(ws, { t: 'err', msg: 'Sala cheia (máximo 12).' });
+        p = addPlayer(room, ws, m.name, false, undefined, m.el);
+      }
+      ensureHost(room);
+    }
+    ws.p = p; ws.room = room;
+    send(ws, { t: 'joined', id: p.id, token: p.token, code: room.code });
+    pushState(room);
+    return;
+  }
+  const p = ws.p, room = ws.room;
+  if (!p || !room || !rooms.has(room.code)) return;
+  const host = room.hostId === p.id;
+  switch (m.t) {
+    case 'i': {
+      if (!Array.isArray(m.a)) return;
+      for (const x of m.a.slice(-10)) {
+        if (!Array.isArray(x)) continue;
+        const seq = x[0] | 0;
+        if (seq <= p.lastSeq) continue;
+        p.lastSeq = seq;
+        p.q.push({ seq, f: +x[1] || 0, s: +x[2] || 0, fl: x[3] | 0, yaw: +x[4], pitch: +x[5] });
+      }
+      break;
+    }
+    case 'elem': {
+      const el = String(m.el || '');
+      if (!ELEMENTS[el]) return;
+      if (room.phase === 'lobby' || !p.alive) { p.el = el; p.nextEl = null; } else p.nextEl = el === p.el ? null : el;
+      pushState(room); break;
+    }
+    case 'settings':
+      if (!host || room.phase !== 'lobby') return;
+      if (MODES[m.mode]) { room.settings.mode = m.mode; room.settings.kills = m.mode === 'tdm' ? 30 : 15; }
+      if (DIFFS[m.diff]) room.settings.diff = m.diff;
+      if (m.botEl === 'mix' || m.botEl === 'fixo') room.settings.botEl = m.botEl;
+      if (m.kills !== undefined) room.settings.kills = clamp(parseInt(m.kills, 10) || 15, 3, 200);
+      if (m.minutes !== undefined) room.settings.minutes = clamp(parseInt(m.minutes, 10) || 8, 1, 30);
+      pushState(room); break;
+    case 'team': {
+      if (room.phase !== 'lobby') return;
+      const who = host && m.id ? room.players.get(String(m.id)) : p;
+      if (!who) return;
+      who.team = m.team === 0 || m.team === 1 ? m.team : 1 - who.team;
+      pushState(room); break;
+    }
+    case 'addbot': {
+      if (!host || room.phase !== 'lobby' || room.players.size >= MAX_PLAYERS) return;
+      const used = new Set(plist(room).map((q) => q.name));
+      const b = addPlayer(room, null, BOT_NAMES.find((n) => !used.has(n)) || 'Monge ' + rid(2), true, m.team === 1 ? 1 : m.team === 0 ? 0 : undefined, randEl());
+      b.connected = true;
+      pushState(room); break;
+    }
+    case 'rmbot':
+      if (!host || room.phase !== 'lobby') return;
+      for (const b of plist(room)) if (b.bot && (!m.id || b.id === m.id)) room.players.delete(b.id);
+      pushState(room); break;
+    case 'start': {
+      if (!host || !['lobby', 'over'].includes(room.phase)) return;
+      const ps = plist(room).filter((q) => q.connected);
+      if (ps.length < 2) return send(ws, { t: 'err', msg: 'Precisa de pelo menos 2 monges (use + Robô para testar).' });
+      if (room.settings.mode === 'tdm') { const c = [0, 0]; for (const q of ps) c[q.team]++; if (!c[0] || !c[1]) return send(ws, { t: 'err', msg: 'Sol e Lua precisam de pelo menos 1 monge cada (use + Robô).' }); }
+      startMatch(room); break;
+    }
+    case 'tolobby':
+      if (host && room.phase !== 'lobby') { room.phase = 'lobby'; room.result = null; room.projs = []; room.pend = []; for (const q of room.players.values()) q.alive = false; pushState(room); }
+      break;
+    case 'leave':
+      ws.p = null; ws.room = null; removePlayer(room, p); break;
+  }
+}
+
+wss.on('connection', (ws) => {
+  ws.alive = true; ws.bucket = 0;
+  ws.on('pong', () => { ws.alive = true; });
+  const refill = setInterval(() => { ws.bucket = 0; }, 1000);
+  ws.on('message', (data) => {
+    if (++ws.bucket > 200) return;
+    let m; try { m = JSON.parse(data); } catch { return; }
+    try { handle(ws, m); } catch (e) { console.error('erro:', e); }
+  });
+  ws.on('close', () => {
+    clearInterval(refill);
+    const p = ws.p, room = ws.room;
+    if (!p || !room || p.ws !== ws) return;
+    p.connected = false; p.alive = false;
+    ensureHost(room); pushState(room);
+    clearTimeout(p.rm);
+    p.rm = setTimeout(() => { if (!p.connected && rooms.has(room.code)) removePlayer(room, p); }, room.phase === 'lobby' ? 15000 : 120000);
+  });
+});
+setInterval(() => { for (const ws of wss.clients) { if (!ws.alive) { ws.terminate(); continue; } ws.alive = false; try { ws.ping(); } catch {} } }, 25000);
+
+server.listen(PORT, () => console.log(`DUELO DOS MONGES rodando em http://localhost:${PORT}`));
+module.exports = { findPath, blocked };

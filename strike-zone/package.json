@@ -1,0 +1,8 @@
+{
+  "name": "strike-zone",
+  "version": "1.0.0",
+  "description": "STRIKE ZONE - tiro em primeira pessoa 3D com times, rodadas, loja e bomba",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "ws": "^8.18.0", "three": "0.158.0" }
+}
