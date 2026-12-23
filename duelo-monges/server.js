@@ -129,7 +129,7 @@ function findPath(x0, z0, x1, z1) {
 }
 
 // ---------- jogadores ----------
-function newState(x, z) { return { x, y: 2.5 + Math.random() * 2, z, vx: 0, vy: 0, vz: 0, g: 0, dc: 0, dt: 0, kt: 0, fl: 1, fc: 0, lp: 0 }; }
+function newState(x, z) { return { x, y: 2.5 + Math.random() * 2, z, vx: 0, vy: 0, vz: 0, g: 0, dc: 0, dt: 0, kt: 0, fl: 1, fc: 0, lp: 0, bt: 0, rc: 0, rg: 0 }; }
 function addPlayer(room, ws, name, bot, team, el) {
   const base = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Monge';
   let nm = base, k = 2;
@@ -175,7 +175,7 @@ function spawnPlayer(room, p) {
   p.yaw = yawTo(-sp[0], -sp[1]); p.pitch = -0.08;
   p.maxhp = E.hp; p.hp = E.hp; p.mana = MANA_MAX; p.alive = true;
   p.nextBasic = room.time + 0.3; p.specAt = room.time + 1; p.prevSpec = false;
-  p.chg = 0; p.fireQ = -1; p.defAt = room.time + 1; p.prevDef = false; p.shield = 0; p.shieldUntil = 0; p.fastUntil = 0;
+  p.empower = 0; p.dodgeUntil = 0; p.chg = 0; p.fireQ = -1; p.defAt = room.time + 1; p.prevDef = false; p.shield = 0; p.shieldUntil = 0; p.fastUntil = 0;
   p.burnUntil = 0; p.slowUntil = 0; p.slowStacks = 0; p.frozenUntil = 0; p.stunUntil = 0; p.powerUntil = 0;
   p.lastHitBy = null; p.lastHitAt = -99;
   p.spawnAt = room.time; p.ai = {};
@@ -263,11 +263,17 @@ function applyKnock(v, dx, dz, h, up) {
 function hitPlayer(room, v, a, dmg, el, o) {
   o = o || {};
   if (!v.alive || room.phase !== 'live') return;
+  // desvio perfeito: impulso na hora certa e o golpe passa direto
+  if (!o.dot && !o.slam && room.time < (v.dodgeUntil || 0) && a && a !== v) {
+    v.dodgeUntil = 0; v.empower = room.time + 4; v.st.dc *= 0.4;
+    ev(room, ['dodge', v.id, a.id]);
+    return;
+  }
   if (room.time - v.spawnAt < PROTECT) { ev(room, ['hit', v.id, a ? a.id : '', 0, 'Protegido', EL_IDS.indexOf(el)]); return; }
   const t = room.time;
   const frozen = t < v.frozenUntil, stunned = t < v.stunUntil, burning = t < v.burnUntil;
-  let combo = '';
-  if (!o.dot) {
+  let combo = o.slam ? 'Esborrachou!' : '';
+  if (!o.dot && !o.slam) {
     if (el === 'fogo' && frozen) { dmg += 16; v.frozenUntil = 0; combo = 'Derreteu!'; }
     else if (el === 'raio' && frozen) { dmg *= 2; v.frozenUntil = 0; combo = 'Estilhaçou!'; }
     else if (el === 'terra' && stunned) { dmg += 15; combo = 'Esmagou!'; }
@@ -336,6 +342,7 @@ const s0x = (p) => p.st.x, s0z = (p) => p.st.z;
 function castBasic(room, p, k) {
   if (room.time < p.nextBasic) return false;
   k = clamp(+k || 0, 0, 1);
+  if (p.empower > room.time) { k = 1; p.empower = 0; } // depois do desvio perfeito: tiro carregado de graça
   const E = ELEMENTS[p.el], B = E.basic, full = k >= 1;
   p.nextBasic = Math.max(p.nextBasic, room.time - DT) + B.rate * (1 + k * 0.4);
   const a = aimFor(p);
@@ -649,9 +656,16 @@ function processInput(room, p, inp) {
   const mul = moveMul(room, p) * (p.chg > DM.CH_MIN ? 0.8 : 1); // carregando: voa um pouco mais devagar
   const fl = p.fl;
   const i = { f: clamp(+inp.f || 0, -1, 1), s: clamp(+inp.s || 0, -1, 1), j: fl & 1, c: fl & 2, d: fl & 64, yaw: p.yaw, pitch: p.pitch };
-  const before = p.st.dc, lp0 = p.st.lp;
+  const before = p.st.dc, lp0 = p.st.lp, sp0 = Math.hypot(p.st.vx, p.st.vy, p.st.vz), kt0 = p.st.kt;
   DM.step(p.st, i, { mul, dcd: ELEMENTS[p.el].dash });
-  if (before <= 0 && p.st.dc > 0) ev(room, ['dash', p.id]);
+  if (before <= 0 && p.st.dc > 0) { ev(room, ['dash', p.id]); p.dodgeUntil = t + 0.32; }
+  if (p.st.rg) ev(room, ['ring', p.id, p.st.rg - 1]);
+  // empurrado com força contra parede ou chão: esborracha
+  if (kt0 > 0 && sp0 > 8 && sp0 - Math.hypot(p.st.vx, p.st.vy, p.st.vz) > 6 && t > (p.slamAt || 0) && live) {
+    p.slamAt = t + 0.8; p.st.kt = 0;
+    const by = p.lastHitBy && t - p.lastHitAt < 2 ? room.players.get(p.lastHitBy) : null;
+    hitPlayer(room, p, by, Math.round(8 + sp0 * 0.8), by ? by.el : 'terra', { slam: 1, stun: 0.5 });
+  }
   if (!lp0 && p.st.lp) ev(room, ['pad', p.id]);
   if (!ctl) { p.prevSpec = !!(fl & 16); p.prevDef = !!(fl & 4); if (!(fl & 8)) p.chg = 0; return; }
   // ataque: toque = tiro normal; segurar e soltar = tiro carregado
@@ -731,6 +745,12 @@ function botThink(room, b) {
     mx += (-dz / dh) * ai.strafeDir * 0.85; mz += (dx / dh) * ai.strafeDir * 0.85;
     my = clamp((clamp(tgt.st.y + ai.alt, 1.5, 13) - s.y) / 3, -1, 1) + ai.strafeV;
     if (hurt && !ai.dashTried) { ai.dashTried = 1; dash = Math.random() < D.dodge; }
+    // magia vindo na direção dele: tenta o desvio perfeito
+    if (!dash && s.dc <= 0 && room.tick % 2 === 0) for (const pr of room.projs) {
+      if (pr.owner === b.id || pr.tornado) continue;
+      const rx = s.x - pr.x, ry = s.y + 1 - pr.y, rz = s.z - pr.z, L = Math.hypot(rx, ry, rz), sp = Math.hypot(pr.vx, pr.vy, pr.vz) || 1;
+      if (L < 7 && (rx * pr.vx + ry * pr.vy + rz * pr.vz) / (L * sp) > 0.9 && Math.random() < D.dodge * 0.5) { dash = true; break; }
+    }
     if (ai.hurtAt && t - ai.hurtAt > 0.4) ai.dashTried = 0;
   } else {
     let g = null;
@@ -832,9 +852,9 @@ function snapshot(room) {
     const s = p.st;
     const ctl = t >= p.frozenUntil && t >= p.stunUntil;
     common.me = {
-      ack: p.ack, st: [r3(s.x), r3(s.y), r3(s.z), r3(s.vx), r3(s.vy), r3(s.vz), s.g, r3(s.dc), r3(s.dt), r3(s.kt), r3(s.fl), r3(s.fc), s.lp],
+      ack: p.ack, st: [r3(s.x), r3(s.y), r3(s.z), r3(s.vx), r3(s.vy), r3(s.vz), s.g, r3(s.dc), r3(s.dt), r3(s.kt), r3(s.fl), r3(s.fc), s.lp, r3(s.bt || 0), r3(s.rc || 0)],
       hp: Math.max(0, Math.round(p.hp)), mx: p.maxhp, mn: Math.round(p.mana), al: p.alive ? 1 : 0, el: EL_IDS.indexOf(p.el),
-      nb: r2(Math.max(0, p.nextBasic - t)), sp: r2(Math.max(0, p.specAt - t)), df: r2(Math.max(0, p.defAt - t)), sh: p.shield > 0 && t < p.shieldUntil ? Math.round(p.shield) : 0, fs: r2(Math.max(0, p.fastUntil - t)), ra: !p.alive && p.respawnAt ? r2(Math.max(0, p.respawnAt - t)) : 0,
+      nb: r2(Math.max(0, p.nextBasic - t)), sp: r2(Math.max(0, p.specAt - t)), df: r2(Math.max(0, p.defAt - t)), em: p.empower > t ? 1 : 0, sh: p.shield > 0 && t < p.shieldUntil ? Math.round(p.shield) : 0, fs: r2(Math.max(0, p.fastUntil - t)), ra: !p.alive && p.respawnAt ? r2(Math.max(0, p.respawnAt - t)) : 0,
       mu: moveMul(room, p), pw: r2(Math.max(0, p.powerUntil - t))
     };
     send(p.ws, common);

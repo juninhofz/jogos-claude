@@ -54,6 +54,12 @@
     PADS.push({ x: c * 20, z: sn * 20, tx: c * 27, tz: sn * 27 });
   }
 
+  // arcos de vento: passar por dentro dá um turbo. Formam um circuito em volta do templo.
+  const RINGS = [], RING_R = 2.6, RING_V = 30;
+  for (let k = 0; k < 8; k++) {
+    const a = k / 8 * Math.PI * 2 + Math.PI / 8, r = k % 2 ? 31 : 24;
+    RINGS.push({ x: Math.cos(a) * r, y: k % 2 ? 11 : 6.5, z: Math.sin(a) * r, nx: -Math.sin(a), ny: 0, nz: Math.cos(a) });
+  }
   const SPAWNS = [];
   for (let k = 0; k < 12; k++) { const a = (k + 0.5) * Math.PI / 6; SPAWNS.push([Math.cos(a) * 36, Math.sin(a) * 36]); }
   // runas: 0 = poder (ilha do céu no centro), 1-2 = vida, 3-4 = mana (terraços), 5-8 = voo (ilhas do céu)
@@ -78,6 +84,10 @@
     if (s.dc > 0) s.dc = Math.max(0, s.dc - DT);
     if (s.kt > 0) s.kt = Math.max(0, s.kt - DT);
     s.fl = 1; s.fc = 0;
+    if (!s.bt) s.bt = 0; if (!s.rc) s.rc = 0;
+    if (s.bt > 0) s.bt = Math.max(0, s.bt - DT);
+    if (s.rc > 0) s.rc = Math.max(0, s.rc - DT);
+    s.rg = 0;
     const sy = Math.sin(i.yaw), cy = Math.cos(i.yaw), pt = i.pitch || 0, sp = Math.sin(pt), cp = Math.cos(pt);
     const f = i.f || 0, st = i.s || 0, up = (i.j ? 1 : 0) - (i.c ? 1 : 0);
     // para onde quer ir: a frente segue a mira (olhar para baixo e ir para a frente = mergulhar)
@@ -93,10 +103,13 @@
     if (s.dt > 0) {
       s.dt = Math.max(0, s.dt - DT);
     } else {
-      const v = FLY_SPEED * mul;
-      const tx = mx * v, ty = my * v * 0.85, tz = mz * v;
+      // mergulho: descer dá velocidade; turbo dos arcos: bem mais rápido por um tempo
+      const dive = my < 0 ? -my : 0;
+      const v = FLY_SPEED * mul * (1 + dive * 0.45 - (my > 0 ? my * 0.08 : 0)) * (1 + s.bt * 0.9);
+      const tx = mx * v, ty = my * v * (0.85 + dive * 0.3), tz = mz * v;
       // acelera rápido, mas freia devagar (desliza no ar)
       let k = ml > 0.05 ? 8 : 4.2;
+      if (s.bt > 0) k = Math.min(k, 3);
       if (s.kt > 0) k = 1.3;
       k = Math.min(1, k * DT);
       s.vx += (tx - s.vx) * k; s.vy += (ty - s.vy) * k; s.vz += (tz - s.vz) * k;
@@ -107,6 +120,18 @@
       if ((s.x - p.x) ** 2 + (s.z - p.z) ** 2 < PAD_R * PAD_R * 2.6 && s.y < 15) { s.vy = Math.min(s.vy + 42 * DT, 15); inPad = 1; break; }
     }
     s.lp = inPad;
+    // arcos de vento
+    if (s.rc <= 0) for (let n = 0; n < RINGS.length; n++) {
+      const g = RINGS[n], rx = s.x - g.x, ry = s.y + 0.9 - g.y, rz = s.z - g.z;
+      const al = rx * g.nx + ry * g.ny + rz * g.nz;
+      if (Math.abs(al) > 1.1) continue;
+      const px = rx - al * g.nx, py = ry - al * g.ny, pz = rz - al * g.nz;
+      if (px * px + py * py + pz * pz > RING_R * RING_R) continue;
+      const sg = s.vx * g.nx + s.vy * g.ny + s.vz * g.nz >= 0 ? 1 : -1;
+      s.vx = g.nx * sg * RING_V; s.vy = g.ny * sg * RING_V + 1; s.vz = g.nz * sg * RING_V;
+      s.bt = 1.1; s.rc = 0.7; s.rg = n + 1; s.dt = 0;
+      break;
+    }
     // limite do céu: empurra de volta com jeitinho
     const r = Math.hypot(s.x, s.z);
     if (r > BOUND_R) { const k = (r - BOUND_R) * 9 * DT; s.vx -= s.x / r * k; s.vz -= s.z / r * k; }
@@ -244,5 +269,5 @@
   const PROJ_IDS = ['fogo', 'gelo', 'terra', 'vento', 'tornado', 'brasa'];
   const MANA_MAX = 100, MANA_REGEN = 11;
 
-  return { DT, R, H, G, SPEED, JUMP, ARENA_R, FLY_T, FLY_CD, FLY_MAX, FLY_SPEED, MIN_Y, BOUND_R, DYN, wallBoxes, WALL_N, WALL_GAP, WALL_H, CH_MIN, CH_MAX, chargeK, DASH_V, PADS, PAD_R, CAM_D, HEAD, BOXES, SPAWNS, RUNES, inArena, step, rayBox, rayWorld, dirFrom, camOf, tipOf, aim, anyOverlap, ELEMENTS, EL_IDS, PROJ_IDS, MANA_MAX, MANA_REGEN };
+  return { DT, R, H, G, SPEED, JUMP, ARENA_R, FLY_T, FLY_CD, FLY_MAX, FLY_SPEED, MIN_Y, BOUND_R, DYN, RINGS, RING_R, wallBoxes, WALL_N, WALL_GAP, WALL_H, CH_MIN, CH_MAX, chargeK, DASH_V, PADS, PAD_R, CAM_D, HEAD, BOXES, SPAWNS, RUNES, inArena, step, rayBox, rayWorld, dirFrom, camOf, tipOf, aim, anyOverlap, ELEMENTS, EL_IDS, PROJ_IDS, MANA_MAX, MANA_REGEN };
 });

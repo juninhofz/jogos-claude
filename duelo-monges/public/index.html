@@ -753,6 +753,16 @@ function buildWorld() {
   // luzinhas das lanternas
   for (const p of lanternPts) { const s = glowSprite(0xffc26a, 1.5, 0.9); s.position.set(p[0], p[1], p[2]); scene.add(s); }
   for (const P of DM.PADS) { const s = glowSprite(0x9ff5e0, 4, 0.8); s.position.set(P.x, 0.5, P.z); scene.add(s); }
+  // arcos de vento (turbo)
+  ringObjs = DM.RINGS.map((R) => {
+    const g = new THREE.Group(); g.position.set(R.x, R.y, R.z);
+    g.lookAt(R.x + R.nx, R.y + R.ny, R.z + R.nz);
+    const t1 = new THREE.Mesh(new THREE.TorusGeometry(DM.RING_R, 0.16, 6, 28), new THREE.MeshBasicMaterial({ color: 0x7ff5dc }));
+    const t2 = new THREE.Mesh(new THREE.TorusGeometry(DM.RING_R - 0.35, 0.05, 4, 28), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7 }));
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(DM.RING_R - 0.2, 28), new THREE.MeshBasicMaterial({ color: 0x9ff5e0, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }));
+    g.add(t1, t2, disc); scene.add(g);
+    return { g, t2, disc, R };
+  });
   // nuvens
   for (let i = 0; i < (MOBILE ? 26 : 44); i++) {
     const a = Math.random() * Math.PI * 2, r = 52 + Math.random() * 120, y = -26 + Math.random() * 18 + (r > 90 ? 10 : 0);
@@ -790,7 +800,7 @@ function mergeGeos(geos) {
   o.setIndex(new THREE.BufferAttribute(idx, 1)); o.computeBoundingSphere();
   return o;
 }
-let runeObjs = [];
+let runeObjs = [], ringObjs = [];
 let sun;
 function initThree() {
   renderer = new THREE.WebGLRenderer({ canvas: $('#cv'), antialias: !MOBILE, powerPreference: 'high-performance' });
@@ -1108,7 +1118,7 @@ function enterGame() {
   $('#pauseTitle').textContent = 'Clique para jogar';
 }
 function onSpawn(m) { yaw = m.yaw; pitch = -0.08; pending = []; pred = null; deathInfo = null; localNextBasic = 0; }
-const stFrom = (a) => ({ x: a[0], y: a[1], z: a[2], vx: a[3], vy: a[4], vz: a[5], g: a[6], dc: a[7], dt: a[8], kt: a[9], fl: a[10] || 0, fc: a[11] || 0, lp: a[12] || 0 });
+const stFrom = (a) => ({ x: a[0], y: a[1], z: a[2], vx: a[3], vy: a[4], vz: a[5], g: a[6], dc: a[7], dt: a[8], kt: a[9], fl: a[10] || 0, fc: a[11] || 0, lp: a[12] || 0, bt: a[13] || 0, rc: a[14] || 0 });
 const stCopy = (s) => Object.assign({}, s);
 const myElId = () => (me ? ELIDS[me.el] : myEl) || 'fogo';
 function onSnap(m) {
@@ -1349,6 +1359,25 @@ function onEvent(e) {
       if (id === meId) break;
       const m = avatars.get(id); if (!m) break;
       const [vol, pan] = spatial(m.g.position.x, m.g.position.z); noise(0.18, 'bandpass', 900, 1, 0.4 * vol, pan, 0.01, 2200);
+      break;
+    }
+    case 'ring': {
+      const [, id, n] = e, R = DM.RINGS[n], q = posOf(id);
+      if (R) ringFx(R.x, R.y, R.z, 0xbff7ea, DM.RING_R + 1.5, 0.35, 0.3);
+      if (q) for (let i = 0; i < 14; i++) spawnP(q.x, q.y + 0.9, q.z, { c: 0xbff7ea, s: 0.5, s1: 0.05, life: 0.4, sp: 0, vx: (Math.random() - 0.5) * 8, vy: (Math.random() - 0.5) * 8, vz: (Math.random() - 0.5) * 8, add: 1 });
+      if (id === meId) { dashKick = 1.6; tone(500, 0.35, 0.4, 'sine', 0, 1400); noise(0.4, 'bandpass', 900, 0.6, 0.6, 0, 0.01, 3000); }
+      else if (q) { const [vol, pan] = spatial(q.x, q.z); tone(500, 0.3, 0.3 * vol, 'sine', pan, 1400); }
+      break;
+    }
+    case 'dodge': {
+      const [, vid, aid] = e, q = posOf(vid);
+      if (q) { sphereFx(q.x, q.y + 1, q.z, 0xffffff, 2, 0.3, 0.6); for (let i = 0; i < 16; i++) spawnP(q.x, q.y + 1, q.z, { c: 0xfff2a0, s: 0.4, s1: 0.05, life: 0.5, vx: (Math.random() - 0.5) * 10, vy: (Math.random() - 0.5) * 10, vz: (Math.random() - 0.5) * 10, add: 1 }); }
+      if (vid === meId) {
+        showCombo('Desvio perfeito!'); $('#combo').style.color = '#fff2a0';
+        dodgeFlash = 0.5; dashKick = 1.2;
+        tone(880, 0.12, 0.4, 'triangle', 0, 1760); tone(1320, 0.25, 0.35, 'sine', 0, 2400, 0.08);
+        toast('Seu próximo tiro sai carregado!', 1800);
+      } else if (aid === meId && q) dmgNum(q.x, q.y + 2.1, q.z, 'Desviou!', 'cb', '#fff');
       break;
     }
     case 'rock': {
@@ -1701,6 +1730,7 @@ function localCast(st, k) {
   const el = myElId(), B = EL[el].basic;
   if (stepTime < localNextBasic || me.nb > B.rate + 0.1) return false;
   k = k || 0;
+  if (me.em) { k = 1; me.em = 0; }
   localNextBasic = Math.max(localNextBasic, stepTime - DT) + B.rate * (1 + k * 0.4);
   if (myMonk) myMonk.castT = 0.28;
   sndCast(el, 0.9 + k * 0.6, 0);
@@ -1938,6 +1968,10 @@ function updateRunes(now) {
     r.gem.rotation.y = now * 1.6; r.g.position.y = DM.RUNES[i].y + 1.1 + Math.sin(now * 2 + i) * 0.15;
     r.halo.material.opacity = 0.6 + Math.sin(now * 3 + i) * 0.25;
   });
+  for (const o of ringObjs) {
+    o.t2.rotation.z = now * 2; o.disc.material.opacity = 0.1 + Math.sin(now * 4) * 0.05;
+    if (Math.random() < (MOBILE ? 0.15 : 0.35)) { const R = o.R, a = Math.random() * 6.28, rr = DM.RING_R; const ux = R.nz, uz = -R.nx; spawnP(R.x + ux * Math.cos(a) * rr, R.y + Math.sin(a) * rr, R.z + uz * Math.cos(a) * rr, { c: 0xbff7ea, s: 0.35, s1: 0.05, life: 0.6, vx: R.nx * 6, vz: R.nz * 6, add: 1 }); }
+  }
   for (const P of DM.PADS) if (Math.random() < (MOBILE ? 0.12 : 0.25)) { const a = Math.random() * 6.28, r = Math.random() * DM.PAD_R; spawnP(P.x + Math.cos(a) * r, 0.2, P.z + Math.sin(a) * r, { c: 0xbff7ea, s: 0.45, s1: 0.1, life: 0.8, vy: 7, add: 1 }); }
 }
 const _cam = new THREE.Vector3(), camFocus = new THREE.Vector3();
@@ -1965,7 +1999,7 @@ function updateCamera(dt) {
     const sp = Math.hypot(pred.vx, pred.vy, pred.vz), side = pred.vx * Math.cos(yaw) - pred.vz * Math.sin(yaw);
     camRoll = lerp(camRoll, clamp(-side / DM.FLY_SPEED * 0.045, -0.055, 0.055), 1 - Math.exp(-dt * 6));
     dashKick = Math.max(0, dashKick - dt * 3);
-    camFov = lerp(camFov, (MOBILE ? 80 : 72) + clamp(sp / DM.FLY_SPEED, 0, 1.6) * 5 + dashKick * 7, 1 - Math.exp(-dt * 5));
+    camFov = lerp(camFov, (MOBILE ? 80 : 72) + clamp(sp / DM.FLY_SPEED, 0, 2.2) * 5 + dashKick * 7, 1 - Math.exp(-dt * 5));
     camera.rotation.set(pitch, yaw, camRoll);
     viewYaw = yaw;
     myMonk.g.visible = t > 1.2;
@@ -2040,9 +2074,10 @@ function updateHud() {
   window.__prevHp = me.hp;
   if (meAlive && me.hp < me.mx && performance.now() - (window.__healT || 0) < 400) st.push('<span style="background:#2fa860">Curando</span>');
   if (me.sh > 0) st.push(`<span style="background:#3a9fd9">Escudo ${me.sh}</span>`);
+  if (me.em) st.push('<span style="background:#c9a21a">Tiro forte pronto</span>');
   if (me.fs > 0) st.push(`<span style="background:#1f9c82">Rapidez ${Math.ceil(me.fs)}s</span>`);
   $('#status').innerHTML = st.join('');
-  $('#frost').style.opacity = (fl & 4) ? 1 : 0;
+  if (!(dodgeFlash > 0)) $('#frost').style.opacity = (fl & 4) ? 1 : 0;
   // botões de magia
   const atkIc = svg(el), spIc = svg(el);
   for (const id of ['#abAtk .ic', '#bAtk .ic']) { const n = $(id); if (n.dataset.el !== el) { n.dataset.el = el; n.innerHTML = atkIc; } }
@@ -2091,7 +2126,10 @@ function updateHud() {
 }
 const SHORT = { fogo: ['METEORO', 'BRASAS'], gelo: ['NOVA', 'ESCUDO'], raio: ['CORRENTE', 'TELEPORTE'], terra: ['ERUPÇÃO', 'PAREDE'], vento: ['TORNADO', 'RAJADA'] };
 const DEF_IC = { fogo: 'fan', gelo: 'shield', raio: 'blink', terra: 'wall', vento: 'gust' };
+let dodgeFlash = 0;
 function updateHudFast(dt) {
+  if (dodgeFlash > 0) { dodgeFlash = Math.max(0, dodgeFlash - dt); $('#frost').style.boxShadow = 'inset 0 0 160px 60px rgba(255,245,190,.9)'; $('#frost').style.opacity = dodgeFlash * 2; }
+  else if ($('#frost').style.boxShadow) { $('#frost').style.boxShadow = ''; }
   // anel de carga em volta da mira
   const ck = meAlive ? DM.chargeK(myChg) : 0, chEl = $('#chg');
   chEl.style.opacity = ck > 0 ? 1 : 0;
