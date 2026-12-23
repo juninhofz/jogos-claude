@@ -325,6 +325,8 @@ body.mobile .nt { font-size: 11px; } body.mobile .nt i { width: 46px; height: 5p
       <button class="btn red" id="resumeBtn" style="margin:10px 0;font-size:22px;padding:8px 30px">Jogar</button>
       <label class="lbl">Sensibilidade da mira: <span id="sensV"></span></label>
       <input type="range" id="sensIn" min="0.2" max="3" step="0.05" style="width:100%">
+      <label class="lbl" style="margin-top:8px">Gráfico:</label>
+      <div class="seg" id="gfxSeg"><button data-g="alto">Alto</button><button data-g="medio">Médio</button><button data-g="leve">Leve</button></div>
       <label class="lbl" style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer"><input type="checkbox" id="assistIn" style="width:20px;height:20px"> Mira assistida (gruda um pouco no inimigo)</label>
       <div class="row" style="justify-content:center;margin-top:12px">
         <button class="btn small white hostOnly" id="toLobbyBtn">Voltar todos para a sala</button>
@@ -373,6 +375,15 @@ function goFull() {
 document.querySelectorAll('.iosTip').forEach((e) => { e.innerHTML = IOS && !STANDALONE ? '<b>iPhone</b> O iPhone não deixa site ficar em tela cheia. Para jogar em tela cheia: toque em <b>Compartilhar</b> (quadrado com seta) → <b>Adicionar à Tela de Início</b>, e abra o jogo pelo ícone novo.' : ''; e.classList.toggle('hidden', !(IOS && !STANDALONE)); });
 document.querySelectorAll('.mobOnly').forEach((e) => e.classList.toggle('hidden', !MOBILE || IOS));
 const EL = DM.ELEMENTS, ELIDS = DM.EL_IDS, DT = DM.DT;
+// qualidade do gráfico: alto (padrão), medio ou leve (para celular fraco)
+let GFX = localStorage.getItem('dm_gfx') || 'alto';
+if (!['alto', 'medio', 'leve'].includes(GFX)) GFX = 'alto';
+const DPR = devicePixelRatio || 1;
+const GQ = {
+  alto: { pr: Math.min(DPR, MOBILE ? 1.75 : 2), prMin: 1, aa: true, shadow: MOBILE ? 1024 : 2048, parts: MOBILE ? 180 : 300 },
+  medio: { pr: Math.min(DPR, 1.35), prMin: 0.85, aa: true, shadow: 1024, parts: 130 },
+  leve: { pr: Math.min(DPR, 1), prMin: 0.6, aa: false, shadow: 0, parts: 80 }
+}[GFX];
 const TEAM_COL = ['#FF8A1F', '#4F8DFF'], TEAM_NAME = ['Sol', 'Lua'], TEAM_HEX = [0xff9a1f, 0x5a95ff];
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -591,7 +602,7 @@ function canvasTex(size, draw, repeat = true) {
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.anisotropy = 4;
+  t.anisotropy = GFX === 'leve' ? 2 : 8;
   return t;
 }
 function speckle(g, s, n, a) { for (let i = 0; i < n; i++) { g.fillStyle = `rgba(${Math.random() < 0.5 ? '0,0,0' : '255,255,255'},${Math.random() * a})`; g.fillRect(Math.random() * s, Math.random() * s, 1 + Math.random() * 2, 1 + Math.random() * 2); } }
@@ -817,17 +828,17 @@ function mergeGeos(geos) {
 let runeObjs = [], ringObjs = [];
 let sun;
 function initThree() {
-  renderer = new THREE.WebGLRenderer({ canvas: $('#cv'), antialias: !MOBILE, powerPreference: 'high-performance' });
-  pr = MOBILE ? Math.min(devicePixelRatio || 1, 1) : Math.min(devicePixelRatio, 1.75);
+  renderer = new THREE.WebGLRenderer({ canvas: $('#cv'), antialias: GQ.aa, powerPreference: 'high-performance' });
+  pr = GQ.pr;
   renderer.setPixelRatio(pr);
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0xbfdcf5);
   scene.fog = new THREE.Fog(0xf3e6d6, 90, MOBILE ? 230 : 300);
-  renderer.shadowMap.enabled = !MOBILE; renderer.shadowMap.type = THREE.PCFSoftShadowMap; renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.enabled = !!GQ.shadow; renderer.shadowMap.type = THREE.PCFSoftShadowMap; renderer.shadowMap.autoUpdate = false;
   camera = new THREE.PerspectiveCamera(MOBILE ? 80 : 72, 1, 0.1, 900); camera.rotation.order = 'YXZ';
   scene.add(new THREE.HemisphereLight(0xeaf2ff, 0x9c8160, 2.1));
   sun = new THREE.DirectionalLight(0xfff0d8, 2.2); sun.position.set(26, 44, -18); scene.add(sun);
-  sun.castShadow = !MOBILE; sun.shadow.mapSize.set(2048, 2048);
+  sun.castShadow = !!GQ.shadow; sun.shadow.mapSize.set(GQ.shadow || 512, GQ.shadow || 512);
   Object.assign(sun.shadow.camera, { left: -46, right: 46, top: 46, bottom: -46, near: 1, far: 150 }); sun.shadow.camera.updateProjectionMatrix();
   sun.shadow.bias = -0.0012; sun.shadow.normalBias = 0.05;
   vcMat = new THREE.MeshLambertMaterial({ vertexColors: true });
@@ -994,7 +1005,7 @@ function animMonk(m, dt, o) {
 
 // ---------- efeitos ----------
 let live = [], pool = [];
-const PMAX = MOBILE ? 90 : 260;
+const PMAX = GQ.parts;
 function spawnP(x, y, z, o) {
   if (!scene) return;
   let p = pool.pop();
@@ -1552,6 +1563,10 @@ document.addEventListener('pointerlockchange', () => {
 $('#fullBtn').onclick = () => { goFull(); $('#pause').classList.add('hidden'); };
 $('#resumeBtn').onclick = () => { goFull(); audioInit(); $('#pause').classList.add('hidden'); if (!MOBILE) lockPointer(); };
 $('#sensIn').value = sens; $('#sensV').textContent = sens.toFixed(2);
+document.querySelectorAll('#gfxSeg button').forEach((b) => {
+  b.classList.toggle('on', b.dataset.g === GFX);
+  b.onclick = () => { if (b.dataset.g === GFX) return; localStorage.setItem('dm_gfx', b.dataset.g); toast('Mudando o gráfico…', 1200); setTimeout(() => location.reload(), 300); };
+});
 let aimAssist = localStorage.getItem('dm_assist') !== '0';
 $('#assistIn').checked = aimAssist;
 $('#assistIn').onchange = () => { aimAssist = $('#assistIn').checked; localStorage.setItem('dm_assist', aimAssist ? '1' : '0'); };
@@ -1895,9 +1910,10 @@ function perfTune(dt) {
   perfAcc += dt; perfN++; perfT += dt;
   if (perfT < 2) return;
   const ms = perfAcc / perfN * 1000; perfAcc = 0; perfN = 0; perfT = 0;
-  const maxPr = Math.min(devicePixelRatio || 1, 1.25);
-  if (ms > 26 && pr > 0.55) pr = Math.max(0.55, pr - 0.15);
-  else if (ms < 17 && pr < maxPr) pr = Math.min(maxPr, pr + 0.1);
+  // só baixa a resolução se estiver travando de verdade (menos de ~28 quadros por segundo)
+  const maxPr = GQ.pr;
+  if (ms > 36 && pr > GQ.prMin) pr = Math.max(GQ.prMin, pr - 0.15);
+  else if (ms < 22 && pr < maxPr) pr = Math.min(maxPr, pr + 0.1);
   else return;
   renderer.setPixelRatio(pr); resize();
 }
@@ -2068,7 +2084,8 @@ function arrowAt(i, x, y, z, cls, label) {
   if (onScreen) { el.style.left = ((sx + 1) / 2 * innerWidth) + 'px'; el.style.top = ((1 - sy) / 2 * innerHeight - 30) + 'px'; el.firstChild.style.transform = 'rotate(180deg)'; el.lastChild.textContent = label; return; }
   const ang = Math.atan2(sy, sx), mx = innerWidth / 2 - 40, my = innerHeight / 2 - 50;
   const k = Math.min(mx / Math.abs(Math.cos(ang) || 1e-6), my / Math.abs(Math.sin(ang) || 1e-6));
-  el.style.left = (innerWidth / 2 + Math.cos(ang) * k) + 'px'; el.style.top = (innerHeight / 2 - Math.sin(ang) * k) + 'px';
+  // longe das barras de vida e dos botões (embaixo)
+  el.style.left = clamp(innerWidth / 2 + Math.cos(ang) * k, 40, innerWidth - 40) + 'px'; el.style.top = clamp(innerHeight / 2 - Math.sin(ang) * k, 80, innerHeight - (MOBILE ? 150 : 120)) + 'px';
   el.firstChild.style.transform = `rotate(${90 - ang * 180 / Math.PI}deg)`;
   el.lastChild.textContent = label;
 }
