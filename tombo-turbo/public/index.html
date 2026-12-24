@@ -118,6 +118,10 @@ label.l { display: block; font-weight: 700; font-size: 14px; margin: 10px 0 4px;
 .mgrid button { border: 2.5px solid var(--ink); border-radius: 11px; background: #fff; font-weight: 800; font-size: 14px; padding: 6px 4px; line-height: 1.1; }
 .mgrid button small { display: block; font-weight: 600; font-size: 11px; opacity: .7; }
 .mgrid button.on { background: var(--sun); box-shadow: 0 3px 0 var(--ink); }
+.cupStp { justify-content: center; gap: 6px; border: 2.5px solid var(--ink); border-radius: 11px; background: #fff; }
+.cupStp .cl { font-size: 13px !important; font-weight: 700 !important; min-width: 0 !important; }
+.cupStp button { width: 34px; height: 34px; font-size: 20px; }
+.cupStp button:disabled { opacity: .35; }
 /* microfone */
 .micBtn { border: 3px solid var(--ink); background: #fff; color: var(--ink); font-weight: 800; display: flex; align-items: center; justify-content: center; gap: 8px; }
 .micBtn svg { width: 24px; height: 24px; flex: none; }
@@ -167,7 +171,7 @@ label.l { display: block; font-weight: 700; font-size: 14px; margin: 10px 0 4px;
   <div id="hostBox">
     <label class="l">O que jogar</label>
     <div id="modeSeg">
-      <div class="mgrid c2"><button data-m="copa">Campeonato<small>3 estágios sorteados</small></button><button data-m="copa6">Campeonato<small>todos os 6 estágios</small></button></div>
+      <div class="mgrid c2"><button data-m="copa">Campeonato<small id="cupTxt">3 estágios sorteados</small></button><div class="stp cupStp"><span class="cl">Estágios:</span><button id="cupM">−</button><span id="cupN">3</span><button id="cupP">+</button></div></div>
       <div class="mgrid"><button data-m="0">Ilhas do Céu</button><button data-m="1">Vulcão</button><button data-m="2">Geleira</button><button data-m="3">Selva do Rio<small>novo</small></button><button data-m="4">Praia Pirata<small>novo</small></button><button data-m="5">Fábrica de Doces<small>novo</small></button></div>
     </div>
     <label class="l">Robôs na corrida</label>
@@ -1126,12 +1130,17 @@ function drawLobby() {
   $('hostBox').classList.toggle('hidden', !host); $('waitBox').classList.toggle('hidden', host);
   $('botN').textContent = r.settings.bots;
   for (const b of $('modeSeg').querySelectorAll('[data-m]')) b.classList.toggle('on', b.dataset.m === String(r.settings.mode));
+  const cn = r.settings.cupN || 3; $('cupN').textContent = cn;
+  $('cupTxt').textContent = cn >= TT.STAGES.length ? 'todos os ' + cn + ' estágios' : cn + ' estágios sorteados';
+  $('cupM').disabled = cn <= 2; $('cupP').disabled = cn >= TT.STAGES.length;
   for (const b of $('diffSeg').children) b.classList.toggle('on', b.dataset.d === r.settings.diff);
 }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 $('botM').onclick = () => wsend({ t: 'set', bots: (S.room.settings.bots | 0) - 1 });
 $('botP').onclick = () => wsend({ t: 'set', bots: (S.room.settings.bots | 0) + 1 });
 $('modeSeg').onclick = (e) => { const b = e.target.closest('[data-m]'); if (b) wsend({ t: 'set', mode: b.dataset.m }); };
+$('cupM').onclick = (e) => { e.stopPropagation(); wsend({ t: 'set', cupN: (S.room.settings.cupN || 3) - 1 }); };
+$('cupP').onclick = (e) => { e.stopPropagation(); wsend({ t: 'set', cupN: (S.room.settings.cupN || 3) + 1 }); };
 $('diffSeg').onclick = (e) => { if (e.target.dataset.d) wsend({ t: 'set', diff: e.target.dataset.d }); };
 $('bStart').onclick = () => { audio(); wsend({ t: 'start' }); };
 $('bLeave').onclick = () => { wsend({ t: 'leave' }); toMenu(); };

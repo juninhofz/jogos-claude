@@ -62,7 +62,7 @@ function pushRoom(room) { const info = roomInfo(room); for (const p of room.play
 function makeRoom() {
   const room = {
     code: rcode(), players: new Map(), host: null, phase: 'lobby',
-    settings: { bots: 5, diff: 'normal', mode: 'copa' }, // mode: 'copa' (3 sorteados), 'copa6' (todos) ou o número do estágio
+    settings: { bots: 5, diff: 'normal', mode: 'copa', cupN: 3 }, // mode: 'copa' (cupN estágios sorteados) ou o número do estágio
     stage: 0, cup: null, nextAt: 0,
     t0: 0, boxes: [], traps: [], bombs: [], finished: [], firstFin: 0, tid: 1, lastSnap: 0
   };
@@ -91,13 +91,13 @@ function beginCup(room) {
   syncBots(room);
   const N = TT.STAGES.length;
   if (room.settings.mode === 'copa') {
-    // 3 estágios sorteados, sempre pelo menos um dos novos (com curvas)
+    // quantos estágios o dono escolheu, sorteados; sempre pelo menos um dos novos (com curvas)
+    const n = Math.max(2, Math.min(N, room.settings.cupN | 0 || 3));
     const all = [...Array(N).keys()].sort(() => Math.random() - 0.5);
-    let order = all.slice(0, 3);
-    if (!order.some((k) => k >= 3)) order[2] = 3 + Math.floor(Math.random() * (N - 3));
-    room.cup = { idx: 0, order: order.sort((a, b) => a - b), pts: {} };
-  } else if (room.settings.mode === 'copa6') room.cup = { idx: 0, order: [...Array(N).keys()], pts: {} };
-  else room.cup = null;
+    const order = all.slice(0, n);
+    if (!order.some((k) => k >= 3)) order[n - 1] = 3 + Math.floor(Math.random() * (N - 3));
+    room.cup = { idx: 0, order, pts: {} }; // ordem sempre aleatória
+  } else room.cup = null;
   startRace(room);
 }
 function startRace(room) {
@@ -482,7 +482,8 @@ wss.on('connection', (ws) => {
         if (!isHost || room.phase !== 'lobby') return;
         if (m.bots !== undefined) room.settings.bots = Math.max(0, Math.min(MAX - 1, m.bots | 0));
         if (DIFFS[m.diff]) room.settings.diff = m.diff;
-        if (String(m.mode) === 'copa' || String(m.mode) === 'copa6' || (/^[0-9]$/.test(String(m.mode)) && +m.mode < TT.STAGES.length)) room.settings.mode = String(m.mode);
+        if (String(m.mode) === 'copa' || (/^[0-9]$/.test(String(m.mode)) && +m.mode < TT.STAGES.length)) room.settings.mode = String(m.mode);
+        if (m.cupN !== undefined) { room.settings.cupN = Math.max(2, Math.min(TT.STAGES.length, m.cupN | 0)); room.settings.mode = 'copa'; }
         syncBots(room); pushRoom(room);
         return;
       case 'look':
