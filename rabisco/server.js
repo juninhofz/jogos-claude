@@ -11,7 +11,7 @@ const net = require('net');
 const { WebSocketServer } = require('ws');
 
 // outros jogos da pasta "Jogos Claude" que aparecem neste mesmo endereço (ex.: /lobo)
-const GAMES = { '/strike': 3002, '/lobo': 3003, '/monges': 3004 };
+const GAMES = { '/strike': 3002, '/lobo': 3003, '/monges': 3004, '/corrida': 3005 };
 function gameFor(url) {
   for (const [prefix, port] of Object.entries(GAMES)) if (url === prefix || url.startsWith(prefix + '/') || url.startsWith(prefix + '?')) return { prefix, port };
   return null;

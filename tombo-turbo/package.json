@@ -1,0 +1,8 @@
+{
+  "name": "tombo-turbo",
+  "version": "1.0.0",
+  "description": "TOMBO TURBO - corrida maluca 3D com obstáculos e poderes",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "ws": "^8.18.0", "three": "0.158.0" }
+}
