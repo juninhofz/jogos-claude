@@ -2,7 +2,8 @@
 /**
  * TOMBO TURBO — servidor da corrida maluca.
  * Cada navegador cuida do próprio boneco (fica liso no celular) e manda a posição.
- * O servidor cuida das salas, robôs, caixas de poder, cascas, bombas, choque e da chegada.
+ * O servidor cuida das salas, do campeonato de 3 estágios, robôs, caixas de poder,
+ * cascas, bombas, choque e da chegada.
  */
 const http = require('http');
 const fs = require('fs');
@@ -34,7 +35,8 @@ const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 
 const rooms = new Map();
 const MAX = 12;
-const COUNTDOWN = 3.5, END_WAIT = 30, MAX_RACE = 300, BOX_RESPAWN = 2.5;
+const COUNTDOWN = 3.5, END_WAIT = 30, MAX_RACE = 300, BOX_RESPAWN = 2.5, NEXT_WAIT = 12;
+const POINTS = [10, 8, 6, 5, 4, 3, 2, 2, 1, 1, 1, 1];
 const DIFFS = { facil: { spd: 0.8, err: 0.35, item: 0.4 }, normal: { spd: 0.9, err: 0.18, item: 0.7 }, dificil: { spd: 0.98, err: 0.06, item: 1 } };
 const BOT_NAMES = ['Pipoca', 'Trovão', 'Bolinha', 'Faísca', 'Biscoito', 'Foguete', 'Jujuba', 'Turbina', 'Paçoca', 'Cometa', 'Pudim', 'Ventania'];
 const COLORS = ['#FF5A4E', '#3AA0FF', '#FFC62E', '#2BD98A', '#B36BFF', '#FF8A1F', '#FF6FB5', '#22D3EE', '#9BE15D', '#F5F5F5', '#6B7BFF', '#C9864A'];
@@ -51,6 +53,7 @@ const clean = (s, n) => String(s || '').replace(/[<>]/g, '').trim().slice(0, n);
 function roomInfo(room) {
   return {
     t: 'room', code: room.code, host: room.host, phase: room.phase, settings: room.settings,
+    stages: TT.STAGES.map((s) => s.name),
     players: plist(room).map((p) => ({ id: p.id, name: p.name, color: p.color, hat: p.hat, bot: !!p.bot }))
   };
 }
@@ -59,8 +62,9 @@ function pushRoom(room) { const info = roomInfo(room); for (const p of room.play
 function makeRoom() {
   const room = {
     code: rcode(), players: new Map(), host: null, phase: 'lobby',
-    settings: { bots: 5, diff: 'normal' },
-    t0: 0, boxes: TT.ITEM_BOXES.map(() => 0), traps: [], bombs: [], finished: [], firstFin: 0, tid: 1, lastSnap: 0
+    settings: { bots: 5, diff: 'normal', mode: 'copa' }, // mode: 'copa' (3 estágios) ou '0' / '1' / '2'
+    stage: 0, cup: null, nextAt: 0,
+    t0: 0, boxes: [], traps: [], bombs: [], finished: [], firstFin: 0, tid: 1, lastSnap: 0
   };
   rooms.set(room.code, room);
   return room;
@@ -83,9 +87,17 @@ function syncBots(room) {
 }
 
 // ---------- corrida ----------
-function startRace(room) {
+function beginCup(room) {
   syncBots(room);
+  if (room.settings.mode === 'copa') room.cup = { idx: 0, order: [0, 1, 2], pts: {} };
+  else room.cup = null;
+  startRace(room);
+}
+function startRace(room) {
+  room.stage = room.cup ? room.cup.order[room.cup.idx] : Math.max(0, Math.min(2, +room.settings.mode || 0));
+  TT.useStage(room.stage);
   room.phase = 'race';
+  room.nextAt = 0;
   room.t0 = now() + COUNTDOWN;
   room.boxes = TT.ITEM_BOXES.map(() => 0);
   room.traps = []; room.bombs = []; room.finished = []; room.firstFin = 0; room.humansDoneAt = 0;
@@ -96,12 +108,12 @@ function startRace(room) {
     p.s = TT.newState(sp.x, sp.z);
     p.item = null; p.fin = 0; p.ftime = 0; p.last = now(); p.flags = 0;
     if (p.bot) {
-      p.ai = { lane: (Math.random() - 0.5) * 4, jt: 0, it: 1 + Math.random() * 3, stuck: 0, bestZ: p.s.z, wait: 0, react: Math.random() };
+      p.ai = { lane: (Math.random() - 0.5) * 4, it: 1 + Math.random() * 3, stuck: 0, bestZ: p.s.z, bx: p.s.x, wait: 0, react: Math.random() };
       p.inp = { mx: 0, mz: 1, j: 0, d: 0, spd: 1 };
     }
   });
   pushRoom(room);
-  bcast(room, { t: 'go', t0: room.t0, now: now(), spawns: order.map((p) => [p.id, p.spawn]) });
+  bcast(room, { t: 'go', t0: room.t0, now: now(), stage: room.stage, cup: room.cup ? { n: room.cup.idx + 1, of: room.cup.order.length } : null, spawns: order.map((p) => [p.id, p.spawn]) });
 }
 
 const raceT = (room) => now() - room.t0;
@@ -116,7 +128,6 @@ function rankList(room) {
 
 function giveItem(room, p) {
   const rk = rankList(room), pos = rk.indexOf(p), frac = rk.length > 1 ? pos / (rk.length - 1) : 0.5;
-  // quem está na frente ganha coisas de defesa; quem está atrás, coisas de ataque
   const table = frac < 0.34 ? ['casca', 'casca', 'escudo', 'bomba', 'mola', 'turbo']
     : frac < 0.67 ? ['turbo', 'bomba', 'casca', 'escudo', 'mola', 'raio']
       : ['turbo', 'turbo', 'raio', 'bomba', 'mola', 'raio', 'escudo'];
@@ -138,8 +149,8 @@ function useItem(room, p, aim) {
   } else if (it === 'casca') {
     const bx = s.x - Math.sin(s.yaw) * 1.4, bz = s.z - Math.cos(s.yaw) * 1.4;
     const gy = TT.groundAt(bx, bz, s.y + 0.6, raceT(room));
-    const tr = { id: room.tid++, x: r2(bx), y: r2(gy > -1e8 ? gy : s.y), z: r2(bz), owner: p.id, t: now() };
     if (gy < -1e8) return bcast(room, { t: 'fx', k: 'casca', id: p.id });
+    const tr = { id: room.tid++, x: r2(bx), y: r2(gy), z: r2(bz), owner: p.id, t: now() };
     room.traps.push(tr);
     if (room.traps.length > 30) { const o = room.traps.shift(); bcast(room, { t: 'trapgone', id: o.id }); }
     bcast(room, { t: 'trap', id: tr.id, x: tr.x, y: tr.y, z: tr.z, by: p.id });
@@ -150,7 +161,6 @@ function useItem(room, p, aim) {
     room.bombs.push(b);
     bcast(room, { t: 'bomb', id: b.id, x: r2(b.x), y: r2(b.y), z: r2(b.z), vx: r2(b.vx), vy: r2(b.vy), vz: r2(b.vz), by: p.id });
   } else if (it === 'raio') {
-    // atordoa quem está na frente
     const ids = [];
     for (const o of plist(room)) {
       if (o === p || !o.s || o.fin || o.s.z <= s.z + 0.5) continue;
@@ -173,67 +183,69 @@ function endRace(room) {
   if (room.phase !== 'race') return;
   room.phase = 'results';
   const rk = rankList(room);
-  bcast(room, { t: 'end', res: rk.map((p, k) => ({ id: p.id, name: p.name, color: p.color, hat: p.hat, bot: !!p.bot, place: k + 1, fin: p.fin, time: p.fin ? r2(p.ftime) : null, prog: r2(TT.progress(p.s)) })) });
+  const res = rk.map((p, k) => ({ id: p.id, name: p.name, color: p.color, hat: p.hat, bot: !!p.bot, place: k + 1, fin: p.fin, time: p.fin ? r2(p.ftime) : null, prog: r2(TT.progress(p.s)), gain: 0 }));
+  let cup = null;
+  if (room.cup) {
+    for (const r of res) { r.gain = r.fin ? (POINTS[r.place - 1] || 1) : (r.prog > 0.5 ? 1 : 0); room.cup.pts[r.id] = (room.cup.pts[r.id] || 0) + r.gain; }
+    const last = room.cup.idx >= room.cup.order.length - 1;
+    const table = plist(room).map((p) => ({ id: p.id, name: p.name, color: p.color, bot: !!p.bot, pts: room.cup.pts[p.id] || 0 })).sort((a, b) => b.pts - a.pts);
+    cup = { n: room.cup.idx + 1, of: room.cup.order.length, last, table, next: last ? null : TT.STAGES[room.cup.order[room.cup.idx + 1]].name, wait: NEXT_WAIT };
+    if (!last) room.nextAt = now() + NEXT_WAIT;
+  }
+  bcast(room, { t: 'end', stage: room.stage, res, cup });
   pushRoom(room);
 }
+function nextStage(room) {
+  if (!room.cup || room.phase !== 'results' || room.cup.idx >= room.cup.order.length - 1) return;
+  room.cup.idx++;
+  syncBots(room);
+  startRace(room);
+}
 
-// ---------- robôs ----------
+// ---------- robôs (funcionam em qualquer pista) ----------
+const laneX = (z) => { for (const l of TT.LANES) if (z > l.z0 && z < l.z1) return l.x; return null; };
 function botThink(room, p, t, dt) {
   const s = p.s, ai = p.ai, inp = p.inp, D = DIFFS[room.settings.diff] || DIFFS.normal;
   inp.j = 0; inp.d = 0; inp.spd = D.spd * (0.96 + ai.react * 0.06);
   if (s.rs > 0) return;
-  let tx = ai.lane, look = 5, stop = false;
   const z = s.z;
-  // ponte e plataformas móveis: precisa mirar no meio
-  if (z > 112 && z < 152) tx = 0;
-  if (z > 146 && z < 178) {
-    let row = -1;
-    for (let k = 0; k < TT.MOVERS.length; k++) if (z < TT.MOVERS[k].z1 - 0.3) { row = k; break; }
-    if (row >= 0) {
-      const mv = TT.MOVERS[row];
-      const onIt = z > mv.z0 && z < mv.z1 - 0.3 && s.g;
-      if (!onIt) {
-        const gapStart = row === 0 ? 152 : TT.MOVERS[row - 1].z1;
-        const dist = gapStart - z;
-        const land = TT.moverOff(mv, t + 0.4);
-        const aligned = Math.abs(land - s.x) < 1.3 + D.err;
-        if (dist > 0 && dist < 2.4) {
-          tx = Math.max(row === 0 ? -1.8 : -6, Math.min(row === 0 ? 1.8 : 6, land));
-          if (!aligned) stop = true; else if (dist < 0.9) inp.j = 1;
-        }
-      } else {
-        tx = TT.moverOff(mv, t);
-        const next = TT.MOVERS[row + 1], dist = mv.z1 - z;
-        if (next) {
-          const land = TT.moverOff(next, t + 0.4);
-          if (dist < 2.4) { if (Math.abs(land - s.x) < 1.3 + D.err) { if (dist < 0.9) inp.j = 1; tx = land; } else stop = true; }
-        } else if (dist < 0.9) inp.j = 1;
-      }
-    }
+  const lx = laneX(z);
+  let tx = lx !== null ? lx : ai.lane, stop = false, slow = 1;
+  // molas à frente: mira numa mola
+  let padNear = false, bestPad = null, bpd = 1e9;
+  for (const pd of TT.PADS) if (pd.k === 'bounce' && pd.z1 > z && pd.z0 - z < 12 && Math.abs(pd.y - s.y) < 1) {
+    const cx = (pd.x0 + pd.x1) / 2, d = Math.abs(cx - s.x); if (d < bpd) { bpd = d; bestPad = cx; }
   }
-  if (z > 178 && z < 192) tx = ai.lane > 1 ? 6 : ai.lane < -1 ? -6 : 0;
-  // pisos que piscam: desvia de piso apagado à frente
-  if (z > 80 && z < 106) {
-    const ahead = TT.TILES.filter((tl) => z + 1.5 > tl.z0 && z + 1.5 < tl.z1);
-    let best = tx, bestScore = -1e9;
+  if (bestPad !== null) { tx = bestPad; padNear = true; }
+  // piso que pisca: escolhe o mais seguro à frente
+  const ahead = TT.TILES.filter((tl) => z + 1.5 > tl.z0 && z + 1.5 < tl.z1 && Math.abs(tl.y1 - s.y) < 1);
+  if (ahead.length > 1) {
+    let best = tx, bs = -1e9;
     for (const tl of ahead) {
       const cx = (tl.x0 + tl.x1) / 2, ph = TT.tilePhase(tl, t + 0.3);
       const sc = (ph < TT.TILE_WARN ? 3 : ph < TT.TILE_ON ? 0 : -6) - Math.abs(cx - s.x) * 0.35;
-      if (sc > bestScore) { bestScore = sc; best = cx; }
+      if (sc > bs) { bs = sc; best = cx; }
     }
     tx = best;
   }
   // bolas: foge da faixa da bola que vem
-  if (z > 196 && z < 246) {
-    const bl = TT.ballsAt(t);
+  if (TT.BALLS && z > TT.BALL_RAMP.z0 - 4 && z < TT.BALL_RAMP.z1 + 2) {
     let danger = null;
-    for (const b of bl) if (b.z > z && b.z - z < 12 && Math.abs(b.x - s.x) < 2.6) danger = b;
-    if (danger) tx = danger.x <= -2 ? 0.0 + 2.2 : danger.x >= 2 ? -2.2 : (ai.lane >= 0 ? 4.4 : -4.4) * 0.6;
+    for (const b of TT.ballsAt(t)) if (b.z > z && b.z - z < 12 && Math.abs(b.x - s.x) < 2.6) danger = b;
+    if (danger) tx = danger.x <= -2 ? 2.2 : danger.x >= 2 ? -2.2 : (ai.lane >= 0 ? 2.6 : -2.6);
     else tx = ai.lane > 0 ? 2.2 : -2.2;
   }
-  // desvia do pilar do meio das barras
+  // meteoros: desvia das marcas vermelhas
+  if (TT.METEORS.length) {
+    for (const m of TT.meteorsAt(t)) {
+      if (m.p < m.P - 1.3) continue;
+      const dz = m.z - z, dx = m.x - s.x;
+      if (dz > -2 && dz < 5 && Math.abs(dx) < TT.MET_R + 1) { tx = s.x + (dx > 0 ? -4 : 4); if (dz > 0 && dz < 3.2 && m.p > m.P - 0.6) slow = 0.2; }
+    }
+  }
+  // pilar do meio das barras
   for (const sw of TT.SWEEPERS) { const dz = sw.cz - z; if (dz > -1.5 && dz < 4 && Math.abs(s.y - sw.top) < 1.5 && Math.abs(tx - sw.cx) < 2) tx = sw.cx + (s.x >= sw.cx ? 2.6 : -2.6); }
-  // barras giratórias: pula (ou mergulha) na hora que o braço vai chegar
+  // barras: pula (ou mergulha) na hora que o braço chega
   for (const sw of TT.SWEEPERS) {
     const dxc = s.x - sw.cx, dzc = s.z - sw.cz, rr = Math.hypot(dxc, dzc);
     if (rr > sw.L + 1 || Math.abs(s.y - sw.top) > 1 || !s.g) continue;
@@ -248,25 +260,43 @@ function botThink(room, p, t, dt) {
   // martelos: espera o martelo passar
   for (const hm of TT.HAMMERS) {
     const dz = hm.pz - z;
-    if (dz > 2.3 && dz < (s.bo > 0 ? 7 : 4.8) && Math.abs(s.y - 4) < 0.5) {
-      // só atravessa se o martelo não for passar pelo meio nos próximos instantes
+    if (dz > 2.3 && dz < (s.bo > 0 ? 7 : 4.8) && Math.abs(s.y - hm.fy) < 0.5) {
       let busy = false;
       for (let k = 0; k <= 7; k++) { const hd = TT.hammerHead(hm, t + k * 0.1); if (Math.abs(hd.x - s.x) < 3.0) busy = true; }
       if (busy && ai.react > D.err * 0.5) stop = true;
     }
   }
-  // mola para subir o paredão
-  // (as molas já jogam para cima; só precisa andar reto)
+  // beirada: pula para o próximo pedaço de chão (pedras, plataformas que andam, elevador)
+  ai.wait = Math.max(0, ai.wait - dt);
+  // em cima de plataforma que anda: fica no meio dela
+  const gi = {};
+  if (s.g) { TT.groundAt(s.x, z, s.y + 0.1, t, gi); if (gi.k === 2) { const o = TT.moverPos(gi.m, t); tx = (gi.m.x0 + gi.m.x1) / 2 + o.dx; } }
+  // no ar depois de um pulo planejado: mira onde vai pousar
+  if (!s.g && ai.lt && t < ai.lt.until) tx = ai.lt.x;
+  if (s.g) {
+    const sp = Math.hypot(s.vx, s.vz);
+    const far = TT.groundAt(s.x, z + 0.8 + sp * 0.14, s.y + 0.5, t);
+    if (far < s.y - 1) {
+      let best = null, bs = 1e9;
+      for (let dz = 2; dz <= 5.5; dz += 0.5) for (let dx = -3.5; dx <= 3.5; dx += 0.5) {
+        const gy = TT.groundAt(s.x + dx, z + dz, s.y + 1.6, t + 0.5);
+        const gy2 = TT.groundAt(s.x + dx, z + dz + 0.8, s.y + 1.6, t + 0.6);
+        if (gy > s.y - 0.8 && gy < s.y + 1.6 && gy2 > s.y - 0.8) { const sc = Math.abs(dx) * 1.3 + dz * 0.25; if (sc < bs) { bs = sc; best = { dx, dz }; } }
+      }
+      const near = TT.groundAt(s.x, z + 0.7, s.y + 0.5, t) < s.y - 1;
+      if (best && Math.abs(best.dx) < 1.3 + D.err) { tx = s.x + best.dx; if (near) { inp.j = 1; ai.lt = { x: s.x + best.dx, until: t + 0.9 }; } }
+      else if (!padNear) { stop = true; if (best) tx = s.x + best.dx; else tx = s.x; ai.wait = 1; }
+    }
+  }
   const dx = tx - s.x;
-  let mx = Math.max(-1, Math.min(1, dx * 0.6)), mz = stop ? 0 : 1;
-  if (stop) mx *= 0.5;
+  let mx = Math.max(-1, Math.min(1, dx * 0.6)), mz = stop ? 0 : slow;
+  if (stop) mx *= 0.4;
   inp.mx = mx; inp.mz = mz;
   if (Math.random() < 0.004) ai.lane = (Math.random() - 0.5) * 6;
-  // preso?
-  // preso no mesmo lugar por muito tempo (ex.: encostado numa parede): volta ao checkpoint
+  // preso no mesmo lugar por muito tempo: volta ao checkpoint
   ai.stuck += dt;
   if (ai.stuck > 6) {
-    if (Math.hypot(z - ai.bestZ, s.x - (ai.bx || 0)) < 1.2 && !(z > 146 && z < 178)) s.rs = 0.6;
+    if (Math.hypot(z - ai.bestZ, s.x - ai.bx) < 1.2 && ai.wait <= 0) s.rs = 0.6;
     ai.stuck = 0; ai.bestZ = z; ai.bx = s.x;
   }
   // poder
@@ -278,7 +308,7 @@ function botThink(room, p, t, dt) {
         if (p.item === 'bomba') {
           const tgt = plist(room).find((o) => o !== p && o.s && !o.fin && o.s.z > z && o.s.z - z < 16);
           if (tgt || Math.random() < 0.2) useItem(room, p, tgt ? Math.atan2(tgt.s.x - s.x, tgt.s.z - z) : undefined);
-        } else if (p.item === 'mola') { if (s.g && z > 150 && z < 176) useItem(room, p); else if (Math.random() < 0.3) useItem(room, p); }
+        } else if (p.item === 'mola') { if (Math.random() < 0.3) useItem(room, p); }
         else useItem(room, p);
       }
     }
@@ -289,30 +319,29 @@ function botThink(room, p, t, dt) {
 const TICK = 1 / 30;
 setInterval(() => {
   for (const room of rooms.values()) {
+    if (room.phase === 'results' && room.nextAt && now() > room.nextAt) nextStage(room);
     if (room.phase !== 'race') continue;
+    TT.useStage(room.stage);
     const t = raceT(room), tn = now();
     const list = plist(room);
-    // robôs: física igual à do navegador, em dois passinhos
     for (const p of list) {
       if (!p.bot || !p.s) continue;
-      if (t < 0 || p.fin) { if (p.fin) { p.inp.mx = 0; p.inp.mz = 0.15; } }
-      else botThink(room, p, t, TICK);
+      if (p.fin) { p.inp.mx = 0; p.inp.mz = 0.15; }
+      else if (t >= 0) botThink(room, p, t, TICK);
       if (t < 0) continue;
       for (let k = 0; k < 2; k++) {
         TT.step(p.s, p.inp, t - TICK + k * TICK / 2, TICK / 2);
         for (const o of list) if (o !== p && o.s) TT.pushPeer(p.s, o.s);
       }
-      if (!p.fin && p.s.z > TT.FINISH_Z && p.s.y > 15) finish(room, p, t);
+      if (!p.fin && TT.finished(p.s)) finish(room, p, t);
     }
-    // caixas de poder voltam
     for (let k = 0; k < room.boxes.length; k++) if (room.boxes[k] && tn > room.boxes[k]) { room.boxes[k] = 0; bcast(room, { t: 'box', i: k, on: 1 }); }
-    // robôs pegando caixas e pisando em cascas
     for (const p of list) {
       if (!p.bot || !p.s || p.s.rs > 0 || p.fin) continue;
       if (!p.item) TT.ITEM_BOXES.forEach((b, k) => {
         if (room.boxes[k]) return;
         const dx = p.s.x - b.x, dy = (p.s.y + 0.8) - b.y, dz = p.s.z - b.z;
-        if (dx * dx + dy * dy + dz * dz < 2.6) { room.boxes[k] = tn + BOX_RESPAWN; bcast(room, { t: 'box', i: k, on: 0, by: p.id }); giveItem(room, p); }
+        if (dx * dx + dz * dz < 3.6 && Math.abs(dy) < 1.8) { room.boxes[k] = tn + BOX_RESPAWN; bcast(room, { t: 'box', i: k, on: 0, by: p.id }); giveItem(room, p); }
       });
       for (let k = room.traps.length - 1; k >= 0; k--) {
         const tr = room.traps[k];
@@ -324,7 +353,6 @@ setInterval(() => {
         }
       }
     }
-    // bombas
     for (let k = room.bombs.length - 1; k >= 0; k--) {
       const b = room.bombs[k];
       b.age += TICK; b.vy -= TT.GRAV * TICK;
@@ -340,13 +368,11 @@ setInterval(() => {
         }
       }
     }
-    // fim da corrida
     const humans = list.filter((p) => !p.bot);
     const allHumansDone = humans.length > 0 && humans.every((p) => p.fin);
     const allDone = list.every((p) => p.fin);
     if (allHumansDone && !room.humansDoneAt) { room.humansDoneAt = tn; bcast(room, { t: 'endsoon', s: 8 }); }
     if (allDone || (room.humansDoneAt && tn - room.humansDoneAt > 8) || (room.firstFin && tn - room.firstFin > END_WAIT) || t > MAX_RACE) endRace(room);
-    // retrato da corrida (15 por segundo)
     if (tn - room.lastSnap >= 1 / 15) {
       room.lastSnap = tn;
       const rk = rankList(room);
@@ -386,26 +412,24 @@ wss.on('connection', (ws) => {
         if (plist(room).filter((p) => !p.bot).length >= MAX) return send(ws, { t: 'err', msg: 'A sala está cheia.' });
       } else room = makeRoom();
       me = { id: 'p' + rid(6), name: clean(m.name, 14) || 'Corredor', color: /^#[0-9A-Fa-f]{6}$/.test(m.color) ? m.color : COLORS[0], hat: Math.max(0, Math.min(HATS - 1, m.hat | 0)), bot: false, ws };
-      // tira um robô para caber a pessoa
       if (plist(room).length >= MAX) { const b = plist(room).find((p) => p.bot); if (b) room.players.delete(b.id); }
       room.players.set(me.id, me);
       if (!room.host || !room.players.has(room.host)) room.host = me.id;
       if (room.phase === 'lobby') syncBots(room);
       pushRoom(room);
-      if (room.phase === 'race') {
-        // entrou no meio: assiste até a próxima
-        send(ws, { t: 'go', t0: room.t0, now: now(), spawns: [], spectate: 1 });
-      }
-      if (m.quick && room.host === me.id && room.phase === 'lobby') { room.settings.bots = Math.max(5, room.settings.bots); startRace(room); }
+      if (room.phase === 'race') send(ws, { t: 'go', t0: room.t0, now: now(), stage: room.stage, spawns: [], spectate: 1 });
+      if (m.quick && room.host === me.id && room.phase === 'lobby') { room.settings.bots = Math.max(5, room.settings.bots); room.settings.mode = 'copa'; beginCup(room); }
       return;
     }
     if (!room || !me) return;
+    TT.useStage(room.stage);
     const isHost = room.host === me.id;
     switch (m.t) {
       case 'set':
         if (!isHost || room.phase !== 'lobby') return;
         if (m.bots !== undefined) room.settings.bots = Math.max(0, Math.min(MAX - 1, m.bots | 0));
         if (DIFFS[m.diff]) room.settings.diff = m.diff;
+        if (['copa', '0', '1', '2'].includes(String(m.mode))) room.settings.mode = String(m.mode);
         syncBots(room); pushRoom(room);
         return;
       case 'look':
@@ -414,10 +438,13 @@ wss.on('connection', (ws) => {
         pushRoom(room);
         return;
       case 'start':
-        if (isHost && room.phase !== 'race') startRace(room);
+        if (isHost && room.phase !== 'race') beginCup(room);
+        return;
+      case 'next':
+        if (isHost) nextStage(room);
         return;
       case 'lobby':
-        if (isHost && room.phase === 'results') { room.phase = 'lobby'; syncBots(room); pushRoom(room); }
+        if (isHost && room.phase === 'results') { room.phase = 'lobby'; room.cup = null; room.nextAt = 0; syncBots(room); pushRoom(room); }
         return;
       case 's': {
         if (room.phase !== 'race' || !me.s || !Array.isArray(m.p)) return;
@@ -434,7 +461,7 @@ wss.on('connection', (ws) => {
         const k = m.i | 0, b = TT.ITEM_BOXES[k];
         if (!b || room.boxes[k]) return;
         const dx = me.s.x - b.x, dz = me.s.z - b.z;
-        if (dx * dx + dz * dz > 16) return;
+        if (dx * dx + dz * dz > 36) return;
         room.boxes[k] = now() + BOX_RESPAWN;
         bcast(room, { t: 'box', i: k, on: 0, by: me.id });
         giveItem(room, me);
