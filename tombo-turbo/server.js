@@ -2,7 +2,7 @@
 /**
  * TOMBO TURBO — servidor da corrida maluca.
  * Cada navegador cuida do próprio boneco (fica liso no celular) e manda a posição.
- * O servidor cuida das salas, do campeonato de 3 estágios, robôs, caixas de poder,
+ * O servidor cuida das salas, do campeonato (3 sorteados ou os 6 estágios), robôs, caixas de poder,
  * cascas, bombas, choque e da chegada.
  */
 const http = require('http');
@@ -54,7 +54,7 @@ function roomInfo(room) {
   return {
     t: 'room', code: room.code, host: room.host, phase: room.phase, settings: room.settings,
     stages: TT.STAGES.map((s) => s.name),
-    players: plist(room).map((p) => ({ id: p.id, name: p.name, color: p.color, hat: p.hat, bot: !!p.bot }))
+    players: plist(room).map((p) => ({ id: p.id, name: p.name, color: p.color, hat: p.hat, bot: !!p.bot, voice: p.voice ? 1 : 0 }))
   };
 }
 function pushRoom(room) { const info = roomInfo(room); for (const p of room.players.values()) send(p.ws, { ...info, you: p.id }); }
@@ -62,7 +62,7 @@ function pushRoom(room) { const info = roomInfo(room); for (const p of room.play
 function makeRoom() {
   const room = {
     code: rcode(), players: new Map(), host: null, phase: 'lobby',
-    settings: { bots: 5, diff: 'normal', mode: 'copa' }, // mode: 'copa' (3 estágios) ou '0' / '1' / '2'
+    settings: { bots: 5, diff: 'normal', mode: 'copa' }, // mode: 'copa' (3 sorteados), 'copa6' (todos) ou o número do estágio
     stage: 0, cup: null, nextAt: 0,
     t0: 0, boxes: [], traps: [], bombs: [], finished: [], firstFin: 0, tid: 1, lastSnap: 0
   };
@@ -89,12 +89,19 @@ function syncBots(room) {
 // ---------- corrida ----------
 function beginCup(room) {
   syncBots(room);
-  if (room.settings.mode === 'copa') room.cup = { idx: 0, order: [0, 1, 2], pts: {} };
+  const N = TT.STAGES.length;
+  if (room.settings.mode === 'copa') {
+    // 3 estágios sorteados, sempre pelo menos um dos novos (com curvas)
+    const all = [...Array(N).keys()].sort(() => Math.random() - 0.5);
+    let order = all.slice(0, 3);
+    if (!order.some((k) => k >= 3)) order[2] = 3 + Math.floor(Math.random() * (N - 3));
+    room.cup = { idx: 0, order: order.sort((a, b) => a - b), pts: {} };
+  } else if (room.settings.mode === 'copa6') room.cup = { idx: 0, order: [...Array(N).keys()], pts: {} };
   else room.cup = null;
   startRace(room);
 }
 function startRace(room) {
-  room.stage = room.cup ? room.cup.order[room.cup.idx] : Math.max(0, Math.min(2, +room.settings.mode || 0));
+  room.stage = room.cup ? room.cup.order[room.cup.idx] : Math.max(0, Math.min(TT.STAGES.length - 1, +room.settings.mode || 0));
   TT.useStage(room.stage);
   room.phase = 'race';
   room.nextAt = 0;
@@ -108,7 +115,7 @@ function startRace(room) {
     p.s = TT.newState(sp.x, sp.z);
     p.item = null; p.fin = 0; p.ftime = 0; p.last = now(); p.flags = 0;
     if (p.bot) {
-      p.ai = { lane: (Math.random() - 0.5) * 4, it: 1 + Math.random() * 3, stuck: 0, bestZ: p.s.z, bx: p.s.x, wait: 0, react: Math.random() };
+      p.ai = { lane: (Math.random() - 0.5) * 4, it: 1 + Math.random() * 3, stuck: 0, bz: p.s.z, bx: p.s.x, by: p.s.y, wait: 0, react: Math.random() };
       p.inp = { mx: 0, mz: 1, j: 0, d: 0, spd: 1 };
     }
   });
@@ -122,7 +129,7 @@ function rankList(room) {
   return plist(room).filter((p) => p.s).sort((a, b) => {
     if (a.fin && b.fin) return a.ftime - b.ftime;
     if (a.fin) return -1; if (b.fin) return 1;
-    return b.s.z - a.s.z;
+    return (b.s.ps || 0) - (a.s.ps || 0);
   });
 }
 
@@ -163,7 +170,7 @@ function useItem(room, p, aim) {
   } else if (it === 'raio') {
     const ids = [];
     for (const o of plist(room)) {
-      if (o === p || !o.s || o.fin || o.s.z <= s.z + 0.5) continue;
+      if (o === p || !o.s || o.fin || (o.s.ps || 0) <= (s.ps || 0) + 0.5) continue;
       ids.push(o.id);
       if (o.bot && o.s.sh <= 0) { o.s.st = 1.6; o.s.vx *= 0.2; o.s.vz *= 0.2; }
     }
@@ -202,102 +209,148 @@ function nextStage(room) {
   startRace(room);
 }
 
-// ---------- robôs (funcionam em qualquer pista) ----------
-const laneX = (z) => { for (const l of TT.LANES) if (z > l.z0 && z < l.z1) return l.x; return null; };
+// ---------- robôs (funcionam em qualquer pista, com curvas, água e paredes) ----------
+// O robô pensa "de frente para a pista": f = direção do caminho um pouco à frente, l = lado.
+const laneX = (s) => { for (const l of TT.LANES) if (s.z > l.z0 && s.z < l.z1 && Math.abs(s.x - l.x) < 8) return l.x; return null; };
+function solidAhead(x, z, y) {
+  for (const b of TT.BOXES) if (x > b.x0 - 0.3 && x < b.x1 + 0.3 && z > b.z0 - 0.3 && z < b.z1 + 0.3 && b.y0 < y + 1 && b.y1 > y + 0.6) return b;
+  return null;
+}
 function botThink(room, p, t, dt) {
   const s = p.s, ai = p.ai, inp = p.inp, D = DIFFS[room.settings.diff] || DIFFS.normal;
   inp.j = 0; inp.d = 0; inp.spd = D.spd * (0.96 + ai.react * 0.06);
   if (s.rs > 0) return;
-  const z = s.z;
-  const lx = laneX(z);
-  let tx = lx !== null ? lx : ai.lane, stop = false, slow = 1;
+  const pa = TT.pathAt(s.x, s.z, {});
+  const dir = TT.pathDir(pa.s, 3.5);
+  const fx = dir.fx, fz = dir.fz, lx = fz, lz = -fx;
+  const along = (x, z) => (x - s.x) * fx + (z - s.z) * fz;
+  const lat = (x, z) => (x - s.x) * lx + (z - s.z) * lz;
+  const P = (d, l) => [s.x + fx * d + lx * l, s.z + fz * d + lz * l];
+  const plusZ = fz > 0.95;
+  let tX = pa.cx + lx * ai.lane, tZ = pa.cz + lz * ai.lane, stop = false, slow = 1;
+  const aim = (x, z) => { tX = x; tZ = z; };
+  const aimLat = (l) => { const q = P(0, l); tX = q[0]; tZ = q[1]; };
+  const ln = laneX(s); if (ln !== null && plusZ) aim(ln, s.z);
   // molas à frente: mira numa mola
-  let padNear = false, bestPad = null, bpd = 1e9;
-  for (const pd of TT.PADS) if (pd.k === 'bounce' && pd.z1 > z && pd.z0 - z < 12 && Math.abs(pd.y - s.y) < 1) {
-    const cx = (pd.x0 + pd.x1) / 2, d = Math.abs(cx - s.x); if (d < bpd) { bpd = d; bestPad = cx; }
-  }
-  if (bestPad !== null) { tx = bestPad; padNear = true; }
-  // piso que pisca: escolhe o mais seguro à frente
-  const ahead = TT.TILES.filter((tl) => z + 1.5 > tl.z0 && z + 1.5 < tl.z1 && Math.abs(tl.y1 - s.y) < 1);
-  if (ahead.length > 1) {
-    let best = tx, bs = -1e9;
-    for (const tl of ahead) {
-      const cx = (tl.x0 + tl.x1) / 2, ph = TT.tilePhase(tl, t + 0.3);
-      const sc = (ph < TT.TILE_WARN ? 3 : ph < TT.TILE_ON ? 0 : -6) - Math.abs(cx - s.x) * 0.35;
-      if (sc > bs) { bs = sc; best = cx; }
+  let padNear = false;
+  { let bpd = 1e9, best = null;
+    for (const pd of TT.PADS) if (pd.k === 'bounce' && Math.abs(pd.y - s.y) < 1) {
+      const cx = (pd.x0 + pd.x1) / 2, cz = (pd.z0 + pd.z1) / 2, a = along(cx, cz);
+      if (a > -3 && a < 12) { const d = Math.abs(lat(cx, cz)); if (d < bpd) { bpd = d; best = [cx, cz]; } }
     }
-    tx = best;
-  }
+    if (best) { aim(best[0], best[1]); padNear = true; } }
+  // piso que pisca: escolhe o mais seguro à frente
+  { const ahead = TT.TILES.filter((tl) => {
+      const cx = (tl.x0 + tl.x1) / 2, cz = (tl.z0 + tl.z1) / 2, half = (Math.abs(fx) > 0.5 ? tl.x1 - tl.x0 : tl.z1 - tl.z0) / 2;
+      return Math.abs(along(cx, cz) - 1.5) < half && Math.abs(tl.y1 - s.y) < 1 && Math.abs(lat(cx, cz)) < 12;
+    });
+    if (ahead.length > 1) {
+      let best = null, bs = -1e9;
+      for (const tl of ahead) {
+        const cx = (tl.x0 + tl.x1) / 2, cz = (tl.z0 + tl.z1) / 2, ph = TT.tilePhase(tl, t + 0.3);
+        const sc = (ph < TT.TILE_WARN ? 3 : ph < TT.TILE_ON ? 0 : -6) - Math.abs(lat(cx, cz)) * 0.35;
+        if (sc > bs) { bs = sc; best = [cx, cz]; }
+      }
+      aim(best[0], best[1]);
+    } }
   // bolas: foge da faixa da bola que vem
-  if (TT.BALLS && z > TT.BALL_RAMP.z0 - 4 && z < TT.BALL_RAMP.z1 + 2) {
+  const BR = TT.BALL_RAMP;
+  if (TT.BALLS && plusZ && s.z > BR.z0 - 4 && s.z < BR.z1 + 2 && s.x > BR.x0 - 3 && s.x < BR.x1 + 3) {
+    const bx = (BR.x0 + BR.x1) / 2;
     let danger = null;
-    for (const b of TT.ballsAt(t)) if (b.z > z && b.z - z < 12 && Math.abs(b.x - s.x) < 2.6) danger = b;
-    if (danger) tx = danger.x <= -2 ? 2.2 : danger.x >= 2 ? -2.2 : (ai.lane >= 0 ? 2.6 : -2.6);
-    else tx = ai.lane > 0 ? 2.2 : -2.2;
+    for (const b of TT.ballsAt(t)) if (b.z > s.z && b.z - s.z < 12 && Math.abs(b.x - s.x) < 2.6) danger = b;
+    if (danger) aim(danger.x - bx <= -2 ? bx + 2.2 : danger.x - bx >= 2 ? bx - 2.2 : bx + (ai.lane >= 0 ? 2.6 : -2.6), s.z);
+    else aim(bx + (ai.lane > 0 ? 2.2 : -2.2), s.z);
   }
   // meteoros: desvia das marcas vermelhas
   if (TT.METEORS.length) {
     for (const m of TT.meteorsAt(t)) {
-      if (m.p < m.P - 1.3) continue;
-      const dz = m.z - z, dx = m.x - s.x;
-      if (dz > -2 && dz < 5 && Math.abs(dx) < TT.MET_R + 1) { tx = s.x + (dx > 0 ? -4 : 4); if (dz > 0 && dz < 3.2 && m.p > m.P - 0.6) slow = 0.2; }
+      if (m.p < m.P - 1.3 || Math.abs(m.y - s.y) > 2) continue;
+      const a = along(m.x, m.z), l = lat(m.x, m.z);
+      if (a > -2 && a < 5 && Math.abs(l) < TT.MET_R + 1) { aimLat(l > 0 ? -4 : 4); if (a > 0 && a < 3.2 && m.p > m.P - 0.6) slow = 0.2; }
+    }
+  }
+  // pedras caindo na parede de escalar: fica na coluna livre
+  if (TT.FALLS.length) {
+    for (const f of TT.FALLS) {
+      const a = along(f.x, f.z), l = lat(f.x, f.z);
+      if (a > -1 && a < 4 && Math.abs(l) < 1.7) { const q = TT.fallAt(f, t + 0.25); if (q.on && q.y > s.y - 1) aimLat(l > 0 ? l - 2.05 : l + 2.05); }
     }
   }
   // pilar do meio das barras
-  for (const sw of TT.SWEEPERS) { const dz = sw.cz - z; if (dz > -1.5 && dz < 4 && Math.abs(s.y - sw.top) < 1.5 && Math.abs(tx - sw.cx) < 2) tx = sw.cx + (s.x >= sw.cx ? 2.6 : -2.6); }
-  // barras: pula (ou mergulha) na hora que o braço chega
+  for (const sw of TT.SWEEPERS) {
+    const a = along(sw.cx, sw.cz);
+    if (a > -1.5 && a < 4 && Math.abs(s.y - sw.top) < 1.5) {
+      const lp = lat(sw.cx, sw.cz), lt = lat(tX, tZ);
+      if (Math.abs(lt - lp) < 2) aimLat(lp + (lp <= 0 ? 2.6 : -2.6));
+    }
+  }
+  // barras: pula (ou mergulha) na hora que o braço chega (nadando também dá para pular)
   for (const sw of TT.SWEEPERS) {
     const dxc = s.x - sw.cx, dzc = s.z - sw.cz, rr = Math.hypot(dxc, dzc);
-    if (rr > sw.L + 1 || Math.abs(s.y - sw.top) > 1 || !s.g) continue;
+    const okY = s.sw ? Math.abs(s.y - sw.top) < 1.3 : (s.g && Math.abs(s.y - sw.top) <= 1);
+    if (rr > sw.L + 1 || !okY) continue;
     const ang = Math.atan2(dzc, dxc);
     for (const [a0, hi] of sw.arms) {
       const a = a0 + sw.w * t;
       let da = (ang - a) * Math.sign(sw.w); da = ((da % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
       const tt = (da - (0.5 / Math.max(rr, 1))) / Math.abs(sw.w);
-      if (ai.react * 0.4 < 1 - D.err && tt > 0.04 && tt < (hi ? 0.3 : 0.22)) { if (hi) inp.d = 1; else inp.j = 1; }
+      if (ai.react * 0.4 < 1 - D.err && tt > 0.04 && tt < (hi ? 0.3 : 0.22)) { if (hi && !s.sw) inp.d = 1; else inp.j = 1; }
     }
   }
   // martelos: espera o martelo passar
-  for (const hm of TT.HAMMERS) {
-    const dz = hm.pz - z;
-    if (dz > 2.3 && dz < (s.bo > 0 ? 7 : 4.8) && Math.abs(s.y - hm.fy) < 0.5) {
+  if (plusZ) for (const hm of TT.HAMMERS) {
+    const dz = hm.pz - s.z;
+    if (dz > 2.3 && dz < (s.bo > 0 ? 7 : 4.8) && Math.abs(s.y - hm.fy) < 0.5 && Math.abs(s.x - hm.px) < 6) {
       let busy = false;
       for (let k = 0; k <= 7; k++) { const hd = TT.hammerHead(hm, t + k * 0.1); if (Math.abs(hd.x - s.x) < 3.0) busy = true; }
       if (busy && ai.react > D.err * 0.5) stop = true;
     }
   }
-  // beirada: pula para o próximo pedaço de chão (pedras, plataformas que andam, elevador)
   ai.wait = Math.max(0, ai.wait - dt);
   // em cima de plataforma que anda: fica no meio dela
   const gi = {};
-  if (s.g) { TT.groundAt(s.x, z, s.y + 0.1, t, gi); if (gi.k === 2) { const o = TT.moverPos(gi.m, t); tx = (gi.m.x0 + gi.m.x1) / 2 + o.dx; } }
+  if (s.g) { TT.groundAt(s.x, s.z, s.y + 0.1, t, gi); if (gi.k === 2) { const o = TT.moverPos(gi.m, t); aim((gi.m.x0 + gi.m.x1) / 2 + o.dx, (gi.m.z0 + gi.m.z1) / 2 + o.dz); } }
   // no ar depois de um pulo planejado: mira onde vai pousar
-  if (!s.g && ai.lt && t < ai.lt.until) tx = ai.lt.x;
-  if (s.g) {
+  if (!s.g && !s.sw && ai.lt && t < ai.lt.until) aim(ai.lt.x, ai.lt.z);
+  // nadando: pula para a margem ou para cima de um tronco
+  if (s.sw) {
+    const w = TT.waterAt(s.x, s.z);
+    const [bx, bz] = P(1.3, 0);
+    const gb = TT.groundAt(bx, bz, s.y + 3, t + 0.15);
+    if (w && gb > s.y + 0.6 && gb < w.y + 1.4 && s.y > w.y - TT.SWIM_DEPTH - 0.4) inp.j = 1;
+  }
+  // beirada: pula para o próximo pedaço de chão (pedras, plataformas que andam, elevador)
+  if (s.g && !s.sw) {
     const sp = Math.hypot(s.vx, s.vz);
-    const far = TT.groundAt(s.x, z + 0.8 + sp * 0.14, s.y + 0.5, t);
-    if (far < s.y - 1) {
+    const [ax, az] = P(0.8 + sp * 0.14, 0);
+    const far = TT.groundAt(ax, az, s.y + 0.5, t);
+    if (far < s.y - 1 && !TT.waterAt(ax, az) && !solidAhead(ax, az, s.y)) {
       let best = null, bs = 1e9;
       for (let dz = 2; dz <= 5.5; dz += 0.5) for (let dx = -3.5; dx <= 3.5; dx += 0.5) {
-        const gy = TT.groundAt(s.x + dx, z + dz, s.y + 1.6, t + 0.5);
-        const gy2 = TT.groundAt(s.x + dx, z + dz + 0.8, s.y + 1.6, t + 0.6);
+        const [qx, qz] = P(dz, dx), [rx, rz] = P(dz + 0.8, dx);
+        const gy = TT.groundAt(qx, qz, s.y + 1.6, t + 0.5);
+        const gy2 = TT.groundAt(rx, rz, s.y + 1.6, t + 0.6);
         if (gy > s.y - 0.8 && gy < s.y + 1.6 && gy2 > s.y - 0.8) { const sc = Math.abs(dx) * 1.3 + dz * 0.25; if (sc < bs) { bs = sc; best = { dx, dz }; } }
       }
-      const near = TT.groundAt(s.x, z + 0.7, s.y + 0.5, t) < s.y - 1;
-      if (best && Math.abs(best.dx) < 1.3 + D.err) { tx = s.x + best.dx; if (near) { inp.j = 1; ai.lt = { x: s.x + best.dx, until: t + 0.9 }; } }
-      else if (!padNear) { stop = true; if (best) tx = s.x + best.dx; else tx = s.x; ai.wait = 1; }
+      const [nx, nz] = P(0.7, 0);
+      const near = TT.groundAt(nx, nz, s.y + 0.5, t) < s.y - 1;
+      if (best && Math.abs(best.dx) < 1.3 + D.err) {
+        aimLat(best.dx);
+        if (near) { inp.j = 1; const q = P(best.dz, best.dx); ai.lt = { x: q[0], z: q[1], until: t + 0.9 }; }
+      } else if (!padNear) { stop = true; if (best) aimLat(best.dx); else aimLat(0); ai.wait = 1; }
     }
   }
-  const dx = tx - s.x;
-  let mx = Math.max(-1, Math.min(1, dx * 0.6)), mz = stop ? 0 : slow;
-  if (stop) mx *= 0.4;
-  inp.mx = mx; inp.mz = mz;
+  const le = lat(tX, tZ);
+  let latc = Math.max(-1, Math.min(1, le * 0.6)), fwd = stop ? 0 : slow;
+  if (stop) latc *= 0.4;
+  inp.mx = fx * fwd + lx * latc; inp.mz = fz * fwd + lz * latc;
   if (Math.random() < 0.004) ai.lane = (Math.random() - 0.5) * 6;
   // preso no mesmo lugar por muito tempo: volta ao checkpoint
   ai.stuck += dt;
   if (ai.stuck > 6) {
-    if (Math.hypot(z - ai.bestZ, s.x - ai.bx) < 1.2 && ai.wait <= 0) s.rs = 0.6;
-    ai.stuck = 0; ai.bestZ = z; ai.bx = s.x;
+    if (Math.hypot(s.z - ai.bz, s.x - ai.bx, s.y - ai.by) < 1.2 && ai.wait <= 0) s.rs = 0.6;
+    ai.stuck = 0; ai.bz = s.z; ai.bx = s.x; ai.by = s.y;
   }
   // poder
   if (p.item) {
@@ -306,9 +359,9 @@ function botThink(room, p, t, dt) {
       ai.it = 1 + Math.random() * 3;
       if (Math.random() < D.item) {
         if (p.item === 'bomba') {
-          const tgt = plist(room).find((o) => o !== p && o.s && !o.fin && o.s.z > z && o.s.z - z < 16);
-          if (tgt || Math.random() < 0.2) useItem(room, p, tgt ? Math.atan2(tgt.s.x - s.x, tgt.s.z - z) : undefined);
-        } else if (p.item === 'mola') { if (Math.random() < 0.3) useItem(room, p); }
+          const tgt = plist(room).find((o) => o !== p && o.s && !o.fin && (o.s.ps || 0) > (s.ps || 0) && (o.s.ps || 0) - (s.ps || 0) < 16);
+          if (tgt || Math.random() < 0.2) useItem(room, p, tgt ? Math.atan2(tgt.s.x - s.x, tgt.s.z - s.z) : undefined);
+        } else if (p.item === 'mola') { if (Math.random() < 0.3 && !s.sw) useItem(room, p); }
         else useItem(room, p);
       }
     }
@@ -378,7 +431,7 @@ setInterval(() => {
       const rk = rankList(room);
       const snap = list.filter((p) => p.s).map((p) => {
         const s = p.s;
-        const fl = p.bot ? (s.g ? 1 : 0) | (s.dv ? 2 : 0) | (s.st > 0 ? 4 : 0) | (s.sl > 0 ? 8 : 0) | (s.bo > 0 ? 16 : 0) | (s.sh > 0 ? 32 : 0) | (s.rs > 0 ? 64 : 0) | (s.kt > 0 ? 128 : 0) : p.flags;
+        const fl = p.bot ? TT.flagsOf(s) : p.flags;
         return [p.id, r2(s.x), r2(s.y), r2(s.z), r2(s.yaw), fl, rk.indexOf(p) + 1];
       });
       bcast(room, { t: 'snap', p: snap, T: r2(t) });
@@ -429,7 +482,7 @@ wss.on('connection', (ws) => {
         if (!isHost || room.phase !== 'lobby') return;
         if (m.bots !== undefined) room.settings.bots = Math.max(0, Math.min(MAX - 1, m.bots | 0));
         if (DIFFS[m.diff]) room.settings.diff = m.diff;
-        if (['copa', '0', '1', '2'].includes(String(m.mode))) room.settings.mode = String(m.mode);
+        if (String(m.mode) === 'copa' || String(m.mode) === 'copa6' || (/^[0-9]$/.test(String(m.mode)) && +m.mode < TT.STAGES.length)) room.settings.mode = String(m.mode);
         syncBots(room); pushRoom(room);
         return;
       case 'look':
@@ -451,7 +504,7 @@ wss.on('connection', (ws) => {
         const [x, y, z, yaw, fl] = m.p.map(Number);
         if (![x, y, z, yaw].every(isFinite)) return;
         const s = me.s;
-        s.x = x; s.y = y; s.z = z; s.yaw = yaw; me.flags = fl | 0;
+        s.x = x; s.y = y; s.z = z; s.yaw = yaw; me.flags = fl | 0; s.ps = TT.pathS(x, z);
         s.sh = (fl & 32) ? 1 : 0; s.rs = (fl & 64) ? 1 : 0;
         me.last = now();
         return;
@@ -479,11 +532,20 @@ wss.on('connection', (ws) => {
         return;
       }
       case 'fin':
-        if (room.phase === 'race' && me.s && me.s.z > TT.FINISH_Z - 3) finish(room, me, Math.max(1, raceT(room)));
+        if (room.phase === 'race' && me.s && TT.pathS(me.s.x, me.s.z) > TT.FINISH_Z - 3) finish(room, me, Math.max(1, raceT(room)));
         return;
       case 'leave':
         leave(); send(ws, { t: 'bye' });
         return;
+      // conversa por voz: o servidor só repassa os recados de conexão entre os aparelhos
+      case 'voice':
+        me.voice = !!m.on; pushRoom(room);
+        return;
+      case 'rtc': {
+        const to = room.players.get(m.to);
+        if (to && to.ws && to !== me && m.d && typeof m.d === 'object') send(to.ws, { t: 'rtc', from: me.id, d: m.d });
+        return;
+      }
     }
   });
   ws.on('close', leave);
